@@ -15,6 +15,11 @@ English | [简体中文](README.zh-CN.md)
 
 Annotating bi-temporal change-detection data means flipping back and forth between two phases of large orthoimages, spotting what changed, and painting per-class masks. Generic image editors don't fit this loop: they lack phase-synced comparison, and they don't tie mask pixels to a label color system. **DT-Change-Inspector was built for exactly this loop** and is used in daily annotation production.
 
+<div align="center">
+  <img src="docs/screenshot-main.png" width="960" alt="Main UI: A/B phases side by side with annotation outlines and the full toolbar" />
+  <p><sub>Main UI — A/B phases side by side, annotation outlines, and the full toolbar</sub></p>
+</div>
+
 Everything runs **fully offline** — images never leave the machine.
 
 ## Features
@@ -146,5 +151,3 @@ Electron 43 · onnxruntime-node 1.29 · sharp 0.35 · Node unit tests + pytest �
 ## License
 
 Code is released under the [MIT License](LICENSE). The bundled MobileSAM weights follow their own license — see `electron/models/LICENSE-MobileSAM-in-the-Browser.txt`. MobileSAM: [ChaoningZhang/MobileSAM](https://github.com/ChaoningZhang/MobileSAM).
-
-<!-- TODO: add 2-3 UI screenshots to docs/ and embed here before v4.0.0 (use non-sensitive sample imagery). -->

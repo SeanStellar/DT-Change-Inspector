@@ -15,6 +15,11 @@
 
 双时相变化检测的数据生产，需要标注员在两期大尺寸正射影像之间反复切换找差异，再按类别涂 Mask。通用图像编辑器做不好这件事：没有前后时相的联动对比，也无法把 Mask 像素和标签颜色体系绑定。**本工具就是为这个环节而生**，已在日常标注生产中使用。
 
+<div align="center">
+  <img src="docs/screenshot-main.png" width="960" alt="主界面：A/B 两期左右分屏、标注轮廓与完整工具栏" />
+  <p><sub>主界面 —— A/B 两期左右分屏、标注轮廓与完整工具栏</sub></p>
+</div>
+
 全部功能**完全离线运行**，图片不上传。
 
 ## 功能
@@ -146,5 +151,3 @@ Electron 43 · onnxruntime-node 1.29 · sharp 0.35 · Node 单测 + pytest · el
 ## 许可证
 
 代码以 [MIT License](LICENSE) 发布。内置 MobileSAM 权重遵循其自身许可，见 `electron/models/LICENSE-MobileSAM-in-the-Browser.txt`。MobileSAM 项目：[ChaoningZhang/MobileSAM](https://github.com/ChaoningZhang/MobileSAM)。
-
-<!-- TODO: 在 docs/ 放 2-3 张界面截图（用无敏感信息的示例影像）后在此嵌入。 -->
