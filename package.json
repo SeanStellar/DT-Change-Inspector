@@ -4,8 +4,8 @@
   "description": "双时相影像查看、变化检查与多颜色 Mask 标注工具",
   "main": "electron/main.js",
   "type": "commonjs",
-  "author": "",
-  "license": "UNLICENSED",
+  "author": "SeanStellar",
+  "license": "MIT",
   "scripts": {
     "start": "electron .",
     "test": "node --test electron/tests/*.test.js",
