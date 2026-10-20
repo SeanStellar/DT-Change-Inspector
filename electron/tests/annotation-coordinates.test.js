@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const { canvasPointToImage } = require('../core/annotation-coordinates');
+const { canvasPointToImage, panForZoomAtPoint } = require('../core/annotation-coordinates');
 
 const transform = {
   clip: { x: 0, y: 0, width: 200, height: 200 },
@@ -32,9 +32,34 @@ test('coordinate helper and renderer binding coexist as classic scripts', () => 
   vm.createContext(context);
   vm.runInContext(source, context);
   assert.doesNotThrow(() => vm.runInContext(
-    'const { canvasPointToImage } = window.annotationCoordinates;',
+    'const { canvasPointToImage, panForZoomAtPoint } = window.annotationCoordinates;',
     context,
   ));
+});
+
+test('pointer anchor stays at the same canvas location when zooming in and out', () => {
+  const current = { zoom: 1, panX: 12, panY: -8 };
+  const anchor = { x: 75, y: 140 };
+  for (const nextZoom of [1.15, 1 / 1.15]) {
+    const pan = panForZoomAtPoint(current, nextZoom, anchor, { x: 100, y: 100 });
+    const before = {
+      x: (anchor.x - 100 - current.panX) / current.zoom,
+      y: (anchor.y - 100 - current.panY) / current.zoom,
+    };
+    assert.ok(Math.abs((anchor.x - 100 - pan.panX) / nextZoom - before.x) < 1e-10);
+    assert.ok(Math.abs((anchor.y - 100 - pan.panY) / nextZoom - before.y) < 1e-10);
+  }
+});
+
+test('clamped no-op zoom keeps pan unchanged at zoom limits', () => {
+  const atMaximum = { zoom: 20, panX: 7, panY: -4 };
+  assert.deepEqual(panForZoomAtPoint(atMaximum, 20, { x: 90, y: 40 }, { x: 100, y: 100 }), { panX: 7, panY: -4 });
+  assert.deepEqual(panForZoomAtPoint({ zoom: 0.05, panX: 7, panY: -4 }, 0.05, { x: 90, y: 40 }, { x: 100, y: 100 }), { panX: 7, panY: -4 });
+  const nearMaximum = { zoom: 19, panX: 7, panY: -4 };
+  const anchor = { x: 90, y: 40 };
+  const pan = panForZoomAtPoint(nearMaximum, 20, anchor, { x: 100, y: 100 });
+  assert.ok(Math.abs((anchor.x - 100 - pan.panX) / 20 - (anchor.x - 100 - nearMaximum.panX) / 19) < 1e-10);
+  assert.ok(Math.abs((anchor.y - 100 - pan.panY) / 20 - (anchor.y - 100 - nearMaximum.panY) / 19) < 1e-10);
 });
 
 test('strict mapping accepts only points inside the displayed image', () => {
@@ -42,6 +67,8 @@ test('strict mapping accepts only points inside the displayed image', () => {
   assert.equal(canvasPointToImage(transform, { x: 20, y: 100 }), null);
   assert.equal(canvasPointToImage(transform, { x: 100, y: 10 }), null);
 });
+
+
 
 test('edge snapping clamps letterbox margins to image edges and corners', () => {
   assert.deepEqual(canvasPointToImage(transform, { x: 20, y: 100 }, true), { x: 0, y: 300 });

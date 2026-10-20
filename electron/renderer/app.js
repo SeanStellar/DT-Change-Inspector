@@ -1,7 +1,7 @@
 'use strict';
 
 const api = window.desktopAPI;
-const { canvasPointToImage } = window.annotationCoordinates;
+const { canvasPointToImage, panForZoomAtPoint } = window.annotationCoordinates;
 const canvas = document.getElementById('image-canvas');
 const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
 const annotationCanvas = document.getElementById('annotation-canvas');
@@ -1372,7 +1372,16 @@ canvas.addEventListener('contextmenu', (event) => {
 
 canvas.addEventListener('wheel', (event) => {
   event.preventDefault();
-  state.zoom = Math.max(0.05, Math.min(20, state.zoom * (event.deltaY < 0 ? 1.15 : 1 / 1.15)));
+  const point = canvasPoint(event);
+  const center = {
+    x: state.viewMode === 'compare' ? canvas.width * (point.x < canvas.width / 2 ? 0.25 : 0.75) : canvas.width / 2,
+    y: canvas.height / 2,
+  };
+  const nextZoom = Math.max(0.05, Math.min(20, state.zoom * (event.deltaY < 0 ? 1.15 : 1 / 1.15)));
+  const pan = panForZoomAtPoint(state, nextZoom, point, center);
+  state.zoom = nextZoom;
+  state.panX = pan.panX;
+  state.panY = pan.panY;
   scheduleRender(true);
 }, { passive: false });
 

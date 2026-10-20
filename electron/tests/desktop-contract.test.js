@@ -101,6 +101,7 @@ test('desktop lifecycle and installer expose requested behavior', async () => {
   assert.match(app, /toImagePoint\(point, polygonMode\)/);
   assert.match(app, /toLockedImagePoint\(canvasPoint\(event\), true\)/);
   assert.match(app, /function toImagePoint\(point, clampToEdge = false\)/);
+  assert.match(app, /canvas\.addEventListener\('wheel',[\s\S]*const point = canvasPoint\(event\)[\s\S]*panForZoomAtPoint\(state, nextZoom, point, center\)[\s\S]*state\.panY = pan\.panY/);
   assert.ok(app.indexOf('resetAnnotation()', app.indexOf('async function replaceConnectedColorAt(')) > 0);
   assert.match(app, /swapButtonReady/);
 });
