@@ -1,18 +1,62 @@
 'use strict';
 
-const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, protocol, Tray } = require('electron');
+const {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  protocol,
+  screen,
+  shell,
+  Tray,
+} = require('electron');
 const { createReadStream } = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { Readable } = require('node:stream');
-const { pathToFileURL } = require('node:url');
 const sharp = require('sharp');
 
 const { normalizeLabelDefinitions } = require('./core/labels');
-const { findPairs, maskPathForPair, pathExists, swapPairFiles, uniqueDestination } = require('./core/pairs');
-const { eraseConnected, mergeBinaryMask, paintPolygon, replaceConnectedColor } = require('./core/mask-service');
+const { readJson, writeJsonAtomic } = require('./core/json-store');
+const { loadLabelDocument, saveLabelDocument } = require('./core/label-store');
+const { createLogger } = require('./core/logger');
+const { createMaskHistory } = require('./core/mask-history');
+const {
+  IMAGE_EXTENSIONS,
+  pathExists,
+  resolveMaskTarget,
+  scanPairs,
+  swapPairFiles,
+  uniqueDestination,
+} = require('./core/pairs');
+const {
+  clearMaskCache,
+  eraseConnected,
+  invalidateMaskCache,
+  loadRawMask,
+  mergeBinaryMask,
+  paintPolygon,
+  replaceConnectedColor,
+  saveRawMask,
+} = require('./core/mask-service');
+const {
+  appendDeletedEntry,
+  deletedRootFor,
+  readDeletedEntries,
+  validateDeletedEntry,
+  writeDeletedEntries,
+} = require('./core/recycle');
+const { loadReviewEntries, saveReviewEntries } = require('./core/review-store');
+const { countMaskColors } = require('./core/mask-stats');
 const { SamService } = require('./core/sam-service');
-const { normalizeBlinkInterval } = require('./core/settings');
+const { normalizeBlinkInterval, normalizeRecentDatasets } = require('./core/settings');
+const { loadWindowState, saveWindowState } = require('./core/window-state');
+
+if (process.env.ELECTRON_USER_DATA_DIR) {
+  app.setPath('userData', path.resolve(process.env.ELECTRON_USER_DATA_DIR));
+}
 
 const APP_NAME = '双时相变化检查工具';
 const ROOT = path.resolve(__dirname, '..');
@@ -39,8 +83,13 @@ protocol.registerSchemesAsPrivileged([
 let mainWindow = null;
 let tray = null;
 let quitting = false;
-let lastDeleted = null;
 let samService = null;
+let maskHistory = null;
+let workspaceKey = '';
+let logger = null;
+let windowStateTimer = null;
+let trayHintShown = false;
+let activeWorkspace = { beforeDir: '', afterDir: '', maskDir: '' };
 
 function samModelPaths() {
   const directory = app.isPackaged
@@ -57,6 +106,110 @@ function getSamService() {
   return samService;
 }
 
+function getMaskHistory() {
+  if (!maskHistory) {
+    maskHistory = createMaskHistory({ directory: path.join(app.getPath('userData'), 'mask-history') });
+  }
+  return maskHistory;
+}
+
+function getLogger() {
+  if (!logger) {
+    logger = createLogger({ filePath: path.join(app.getPath('userData'), 'logs', 'app.log') });
+  }
+  return logger;
+}
+
+function logError(message, error) {
+  getLogger().error(message, {
+    message: error?.message || String(error),
+    stack: error?.stack || '',
+  });
+}
+
+function windowStatePath() {
+  return path.join(app.getPath('userData'), 'window-state.json');
+}
+
+function isInside(root, target) {
+  if (!root || !target) return false;
+  const relative = path.relative(path.resolve(root), path.resolve(target));
+  return Boolean(relative) && !relative.startsWith('..') && !path.isAbsolute(relative);
+}
+
+function sameDirectory(left, right) {
+  if (!left || !right) return false;
+  const normalize = (value) => path.resolve(value).replace(/[\\/]+$/, '').toLowerCase();
+  return normalize(left) === normalize(right);
+}
+
+function setActiveWorkspace(value = {}) {
+  activeWorkspace = {
+    beforeDir: typeof value.beforeDir === 'string' ? value.beforeDir : '',
+    afterDir: typeof value.afterDir === 'string' ? value.afterDir : '',
+    maskDir: typeof value.maskDir === 'string' ? value.maskDir : '',
+  };
+}
+
+function assertWorkspace(value = {}) {
+  if (!activeWorkspace.beforeDir || !activeWorkspace.afterDir) throw new Error('尚未载入数据集');
+  if (value.beforeDir && !sameDirectory(value.beforeDir, activeWorkspace.beforeDir)) throw new Error('目录不属于当前数据集');
+  if (value.afterDir && !sameDirectory(value.afterDir, activeWorkspace.afterDir)) throw new Error('目录不属于当前数据集');
+  if (value.maskDir && !sameDirectory(value.maskDir, activeWorkspace.maskDir)) throw new Error('Mask 目录不属于当前数据集');
+}
+
+function assertPairAccess(pair) {
+  if (!pair) throw new Error('图片组无效');
+  if (!isInside(activeWorkspace.beforeDir, pair.beforePath)
+    || !isInside(activeWorkspace.afterDir, pair.afterPath)) {
+    throw new Error('图片组路径不属于当前数据集');
+  }
+  if (pair.maskPath && (!activeWorkspace.maskDir || !isInside(activeWorkspace.maskDir, pair.maskPath))) {
+    throw new Error('Mask 路径不属于当前数据集');
+  }
+}
+
+function assertMaskAccess(value = {}) {
+  if (!activeWorkspace.maskDir) throw new Error('尚未载入 Mask 目录');
+  if (value.maskDir && !sameDirectory(value.maskDir, activeWorkspace.maskDir)) {
+    throw new Error('Mask 目录不属于当前数据集');
+  }
+  if (value.maskPath && !isInside(activeWorkspace.maskDir, value.maskPath)) {
+    throw new Error('Mask 路径不属于当前数据集');
+  }
+}
+
+function assertImageAccess(filePath) {
+  if (!filePath || !IMAGE_EXTENSIONS.has(path.extname(filePath).toLowerCase())) return false;
+  return [activeWorkspace.beforeDir, activeWorkspace.afterDir, activeWorkspace.maskDir]
+    .some((root) => isInside(root, filePath));
+}
+
+function boundsVisible(state) {
+  if (!state || !Number.isFinite(state.x) || !Number.isFinite(state.y)) return true;
+  const rect = { x: state.x, y: state.y, width: state.width, height: state.height };
+  return screen.getAllDisplays().some((display) => {
+    const area = display.workArea;
+    const width = Math.min(rect.x + rect.width, area.x + area.width) - Math.max(rect.x, area.x);
+    const height = Math.min(rect.y + rect.height, area.y + area.height) - Math.max(rect.y, area.y);
+    return width > 80 && height > 80;
+  });
+}
+
+function persistWindowState() {
+  if (!mainWindow) return;
+  const bounds = mainWindow.getNormalBounds ? mainWindow.getNormalBounds() : mainWindow.getBounds();
+  saveWindowState(windowStatePath(), {
+    ...bounds,
+    maximized: mainWindow.isMaximized(),
+  }).catch((error) => logError('window-state-save-failed', error));
+}
+
+function scheduleWindowStateSave() {
+  clearTimeout(windowStateTimer);
+  windowStateTimer = setTimeout(persistWindowState, 350);
+}
+
 function programDirectory() {
   return app.isPackaged ? path.dirname(process.execPath) : ROOT;
 }
@@ -69,33 +222,12 @@ function legacySettingsPath() {
   return path.join(process.env.LOCALAPPDATA || app.getPath('userData'), APP_NAME, SETTINGS_FILENAME);
 }
 
-function programLabelPath() {
+function bundledLabelPath() {
   return path.join(programDirectory(), LABELS_FILENAME);
 }
 
-function fallbackLabelPath() {
+function userLabelPath() {
   return path.join(app.getPath('userData'), LABELS_FILENAME);
-}
-
-async function readJson(filePath, fallback = null) {
-  try {
-    return JSON.parse(await fs.readFile(filePath, 'utf8'));
-  } catch {
-    return fallback;
-  }
-}
-
-async function writeJsonAtomic(filePath, value) {
-  await fs.mkdir(path.dirname(filePath), { recursive: true });
-  const temporary = `${filePath}.tmp`;
-  await fs.writeFile(temporary, JSON.stringify(value, null, 2), 'utf8');
-  try {
-    await fs.rename(temporary, filePath);
-  } catch (error) {
-    if (!['EEXIST', 'EPERM', 'EACCES'].includes(error.code)) throw error;
-    await fs.rm(filePath, { force: true });
-    await fs.rename(temporary, filePath);
-  }
 }
 
 async function fileStamp(filePath) {
@@ -125,7 +257,7 @@ async function serializePair(pair, cacheToken = '') {
 
 async function loadSettings() {
   let value = await readJson(settingsPath());
-  if (!value) value = await readJson(legacySettingsPath(), {});
+  if (!value) value = await readJson(legacySettingsPath());
   const maskOpacity = Number(value?.maskOpacity);
   return {
     beforeDir: typeof value?.before_dir === 'string' ? value.before_dir : (value?.beforeDir || ''),
@@ -133,6 +265,7 @@ async function loadSettings() {
     maskDir: typeof value?.mask_dir === 'string' ? value.mask_dir : (value?.maskDir || ''),
     maskOpacity: Number.isFinite(maskOpacity) ? Math.min(100, Math.max(0, Math.round(maskOpacity))) : 46,
     blinkIntervalMs: normalizeBlinkInterval(value?.blinkIntervalMs),
+    recentDatasets: normalizeRecentDatasets(value?.recentDatasets),
   };
 }
 
@@ -144,20 +277,23 @@ async function saveSettings(value) {
     maskDir: String(value?.maskDir || ''),
     maskOpacity: Number.isFinite(maskOpacity) ? Math.min(100, Math.max(0, Math.round(maskOpacity))) : 46,
     blinkIntervalMs: normalizeBlinkInterval(value?.blinkIntervalMs),
+    recentDatasets: normalizeRecentDatasets(value?.recentDatasets),
   };
   await writeJsonAtomic(settingsPath(), normalized);
   return normalized;
 }
 
 async function loadLabels() {
-  const sourcePath = (await pathExists(programLabelPath())) ? programLabelPath() : fallbackLabelPath();
-  const data = await readJson(sourcePath, {});
-  const labels = normalizeLabelDefinitions(data?.labels);
-  const active = Number(data?.active_label_id ?? data?.activeLabelId ?? 1);
+  const { document, sourcePath } = await loadLabelDocument({
+    userPath: userLabelPath(),
+    seedPath: bundledLabelPath(),
+  });
+  const labels = normalizeLabelDefinitions(document?.labels);
+  const active = Number(document?.active_label_id ?? document?.activeLabelId ?? 1);
   return {
     activeLabelId: Number.isInteger(active) && active >= 0 && active <= 255 ? active : 1,
     labels,
-    sourcePath,
+    sourcePath: sourcePath || userLabelPath(),
   };
 }
 
@@ -171,13 +307,48 @@ async function saveLabels(payload) {
     active_label_id: Number.isInteger(active) && active >= 0 && active <= 255 ? active : 1,
     labels,
   };
+  const sourcePath = await saveLabelDocument(userLabelPath(), value);
+  return { ...value, sourcePath };
+}
+
+async function isDirectory(directory) {
   try {
-    await writeJsonAtomic(programLabelPath(), value);
-    return { ...value, sourcePath: programLabelPath() };
+    const stat = await fs.stat(directory);
+    return stat.isDirectory();
   } catch {
-    await writeJsonAtomic(fallbackLabelPath(), value);
-    return { ...value, sourcePath: fallbackLabelPath() };
+    return false;
   }
+}
+
+async function suggestMaskDir({ beforeDir, afterDir } = {}) {
+  const names = ['Mask', 'mask', 'Masks', 'masks', 'MASKS'];
+  for (const base of [beforeDir, afterDir].filter(Boolean)) {
+    const parent = path.dirname(base);
+    for (const name of names) {
+      const candidate = path.join(parent, name);
+      if (await isDirectory(candidate)) return candidate;
+    }
+  }
+  return '';
+}
+
+async function detectDataset(rootPath) {
+  if (!rootPath) return null;
+  const root = path.resolve(rootPath);
+  for (const [beforeName, afterName] of [['A', 'B'], ['a', 'b']]) {
+    const beforeDir = path.join(root, beforeName);
+    const afterDir = path.join(root, afterName);
+    if (!(await isDirectory(beforeDir)) || !(await isDirectory(afterDir))) continue;
+    let maskDir = '';
+    for (const name of ['Mask', 'mask', 'Masks', 'masks']) {
+      if (await isDirectory(path.join(root, name))) {
+        maskDir = path.join(root, name);
+        break;
+      }
+    }
+    return { beforeDir, afterDir, maskDir };
+  }
+  return null;
 }
 
 async function moveFile(source, destination) {
@@ -191,11 +362,27 @@ async function moveFile(source, destination) {
   }
 }
 
+async function rollbackMoves(completed) {
+  for (const [source, destination] of [...completed].reverse()) {
+    if (await pathExists(destination)) await moveFile(destination, source).catch(() => {});
+  }
+}
+
+async function removeFileWithRetry(filePath, attempts = 8, delayMs = 40) {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      await fs.rm(filePath, { force: true });
+      return;
+    } catch (error) {
+      const retryable = ['EBUSY', 'EPERM', 'EACCES'].includes(error.code);
+      if (!retryable || attempt === attempts - 1) throw error;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
 async function deletePairToRecycle({ pair, beforeDir, afterDir, maskDir }) {
-  const commonParent = path.dirname(beforeDir) === path.dirname(afterDir)
-    ? path.dirname(beforeDir)
-    : programDirectory();
-  const deletedRoot = path.join(commonParent, 'deleted_pairs');
+  const deletedRoot = deletedRootFor({ beforeDir, afterDir, maskDir });
   const moves = [
     [pair.beforePath, await uniqueDestination(path.join(deletedRoot, path.basename(beforeDir), path.basename(pair.beforePath)))],
     [pair.afterPath, await uniqueDestination(path.join(deletedRoot, path.basename(afterDir), path.basename(pair.afterPath)))],
@@ -212,28 +399,50 @@ async function deletePairToRecycle({ pair, beforeDir, afterDir, maskDir }) {
       await moveFile(source, destination);
       completed.push([source, destination]);
     }
+    await appendDeletedEntry(deletedRoot, {
+      pair,
+      moves,
+      deletedAt: new Date().toISOString(),
+    });
   } catch (error) {
-    for (const [source, destination] of completed.reverse()) {
-      if (await pathExists(destination)) await moveFile(destination, source).catch(() => {});
-    }
+    await rollbackMoves(completed);
     throw error;
   }
-  lastDeleted = { pair, moves: moves.map(([source, destination]) => [destination, source]) };
-  return { deleted: true };
+  await getMaskHistory().dropFor([pair.maskPath]);
+  invalidateMaskCache(pair.maskPath);
+  return { deleted: true, deletedRoot };
 }
 
-async function undoDelete() {
-  if (!lastDeleted) return null;
-  for (const [source, destination] of lastDeleted.moves) await moveFile(source, destination);
-  const pair = lastDeleted.pair;
-  lastDeleted = null;
-  return serializePair(pair);
+async function undoDelete({ beforeDir, afterDir, maskDir } = {}) {
+  const deletedRoot = deletedRootFor({ beforeDir, afterDir, maskDir });
+  const entries = await readDeletedEntries(deletedRoot);
+  if (!entries.length) return null;
+  const entry = entries[entries.length - 1];
+  if (!validateDeletedEntry(entry, { root: deletedRoot, beforeDir, afterDir, maskDir })) {
+    throw new Error('回收站清单与当前数据集不匹配');
+  }
+  const completed = [];
+  try {
+    for (const [source, destination] of entry.moves) {
+      if (await pathExists(source)) throw new Error(`恢复目标已存在：${source}`);
+      await moveFile(destination, source);
+      completed.push([source, destination]);
+    }
+  } catch (error) {
+    await rollbackMoves(completed);
+    throw error;
+  }
+  entries.pop();
+  await writeDeletedEntries(deletedRoot, entries);
+  return serializePair(entry.pair);
 }
 
 async function permanentDelete(pair) {
   for (const filePath of [pair.beforePath, pair.afterPath, pair.maskPath].filter(Boolean)) {
     await fs.rm(filePath, { force: true });
   }
+  await getMaskHistory().dropFor([pair.maskPath]);
+  invalidateMaskCache(pair.maskPath);
   return { deleted: true };
 }
 
@@ -241,7 +450,6 @@ function showWindow() {
   if (!mainWindow) return;
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
-  mainWindow.maximize();
   mainWindow.focus();
 }
 
@@ -254,6 +462,10 @@ function createTray() {
   tray.setToolTip(APP_NAME);
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: '显示程序', click: showWindow },
+    {
+      label: '打开日志目录',
+      click: () => { shell.openPath(getLogger().directory).catch(() => {}); },
+    },
     { type: 'separator' },
     {
       label: '彻底退出',
@@ -267,8 +479,9 @@ function createTray() {
   tray.on('double-click', showWindow);
 }
 
-function createWindow() {
-  mainWindow = new BrowserWindow({
+async function createWindow() {
+  const savedState = await loadWindowState(windowStatePath()).catch(() => null);
+  const options = {
     width: 1440,
     height: 900,
     minWidth: 960,
@@ -280,9 +493,18 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
-  });
+  };
+  if (savedState) {
+    options.width = savedState.width;
+    options.height = savedState.height;
+    if (Number.isFinite(savedState.x) && Number.isFinite(savedState.y) && boundsVisible(savedState)) {
+      options.x = savedState.x;
+      options.y = savedState.y;
+    }
+  }
+  mainWindow = new BrowserWindow(options);
   mainWindow.setMenuBarVisibility(false);
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   if (process.argv.includes('--self-test')) {
@@ -320,6 +542,7 @@ function createWindow() {
           });
           result.sam = {
             foregroundPixels: prediction.mask.reduce((sum, value) => sum + value, 0),
+            maskSize: prediction.maskSize,
             score: prediction.score,
             elapsedMs: Date.now() - startedAt,
           };
@@ -328,6 +551,10 @@ function createWindow() {
         process.stdout.write(`ELECTRON_SELF_TEST=${JSON.stringify(result)}\n`);
         if (process.env.ELECTRON_SELF_TEST_OUTPUT) {
           await fs.writeFile(process.env.ELECTRON_SELF_TEST_OUTPUT, JSON.stringify(result, null, 2), 'utf8');
+        }
+        if (process.env.ELECTRON_SELF_TEST_SCREENSHOT) {
+          const image = await mainWindow.webContents.capturePage();
+          await fs.writeFile(process.env.ELECTRON_SELF_TEST_SCREENSHOT, image.toPNG());
         }
         quitting = true;
         app.exit(result.ok ? 0 : 1);
@@ -339,16 +566,48 @@ function createWindow() {
     });
   }
   mainWindow.once('ready-to-show', () => {
-    mainWindow.maximize();
+    if (!savedState || savedState.maximized || process.argv.includes('--self-test')) {
+      mainWindow.maximize();
+    }
     if (!process.argv.includes('--self-test')) mainWindow.show();
   });
+  for (const eventName of ['resize', 'move', 'maximize', 'unmaximize']) {
+    mainWindow.on(eventName, scheduleWindowStateSave);
+  }
   mainWindow.on('close', (event) => {
+    persistWindowState();
     if (!quitting) {
       event.preventDefault();
       mainWindow.hide();
+      if (!trayHintShown && tray) {
+        trayHintShown = true;
+        try {
+          tray.displayBalloon?.({
+            title: APP_NAME,
+            content: '窗口已隐藏到系统托盘。右键托盘图标可选择“彻底退出”。',
+          });
+        } catch {
+          // Balloon notifications are optional.
+        }
+      }
     }
   });
   mainWindow.on('closed', () => { mainWindow = null; });
+}
+
+async function runMaskEdit(target, action, didWrite = () => true) {
+  const history = getMaskHistory();
+  const record = await history.begin(target.targetPath, target.sourcePath);
+  try {
+    const result = await action();
+    if (didWrite(result)) await history.commit(record);
+    else await history.discard(record);
+    return result;
+  } catch (error) {
+    await history.discard(record);
+    logError('mask-edit-failed', error);
+    throw error;
+  }
 }
 
 function registerIpc() {
@@ -362,55 +621,215 @@ function registerIpc() {
   });
   ipcMain.handle('settings:load', loadSettings);
   ipcMain.handle('settings:save', (_event, value) => saveSettings(value));
+  ipcMain.handle('paths:suggest-mask-dir', (_event, value) => suggestMaskDir(value));
+  ipcMain.handle('paths:detect-dataset', (_event, value) => detectDataset(value));
+  ipcMain.on('log:renderer', (_event, value) => {
+    const level = ['info', 'warn', 'error'].includes(value?.level) ? value.level : 'error';
+    getLogger().write(level, `renderer: ${value?.message || ''}`, value?.details);
+  });
   ipcMain.handle('labels:load', loadLabels);
   ipcMain.handle('labels:save', (_event, value) => saveLabels(value));
+  ipcMain.handle('labels:export', async () => {
+    const current = await loadLabels();
+    const result = await dialog.showSaveDialog(mainWindow, {
+      title: '导出标签配置',
+      defaultPath: 'mask_labels.json',
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    });
+    if (result.canceled || !result.filePath) return null;
+    await writeJsonAtomic(result.filePath, {
+      version: 3,
+      label_range: [0, 255],
+      mask_encoding: 'RGB stores selected label color',
+      active_label_id: current.activeLabelId,
+      labels: current.labels,
+    });
+    return result.filePath;
+  });
+  ipcMain.handle('labels:import', async () => {
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: '导入标签配置',
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+      properties: ['openFile'],
+    });
+    if (result.canceled || !result.filePaths[0]) return null;
+    const importedPath = result.filePaths[0];
+    const document = await readJson(importedPath);
+    if (!document || !document.labels || typeof document.labels !== 'object' || Array.isArray(document.labels)) {
+      throw new Error('标签文件格式无效');
+    }
+    const active = Number(document.active_label_id ?? document.activeLabelId);
+    const saved = await saveLabels({
+      labels: document.labels,
+      activeLabelId: Number.isInteger(active) ? active : 1,
+    });
+    return { ...saved, importedPath };
+  });
+  ipcMain.handle('review:load', (_event, value) => {
+    assertWorkspace(value);
+    return loadReviewEntries(value);
+  });
+  ipcMain.handle('review:save', (_event, value) => {
+    assertWorkspace(value);
+    return saveReviewEntries(value, value?.entries);
+  });
   ipcMain.handle('pairs:load', async (_event, value) => {
-    const pairs = await findPairs(value.beforeDir, value.afterDir, value.maskDir);
-    return Promise.all(pairs.map(serializePair));
+    setActiveWorkspace(value);
+    const key = [value.beforeDir, value.afterDir, value.maskDir].join('|');
+    if (key !== workspaceKey) {
+      workspaceKey = key;
+      await getMaskHistory().clear();
+      clearMaskCache();
+    }
+    const result = await scanPairs(value.beforeDir, value.afterDir, value.maskDir);
+    getLogger().info('pairs-loaded', {
+      beforeDir: value.beforeDir,
+      afterDir: value.afterDir,
+      maskDir: value.maskDir,
+      ...result.summary,
+    });
+    return {
+      summary: result.summary,
+      pairs: await Promise.all(result.pairs.map(serializePair)),
+    };
   });
   ipcMain.handle('image:metadata', async (_event, filePath) => {
+    if (!assertImageAccess(filePath)) throw new Error('图像路径不属于当前数据集');
     const metadata = await sharp(filePath).metadata();
-    return { width: metadata.width, height: metadata.height };
+    const rotated = Number(metadata.orientation) >= 5;
+    return {
+      width: rotated ? metadata.height : metadata.width,
+      height: rotated ? metadata.width : metadata.height,
+      orientation: Number(metadata.orientation) || 1,
+    };
   });
-  ipcMain.handle('image:url', (_event, filePath) => imageUrl(filePath));
+  ipcMain.handle('image:url', (_event, filePath) => {
+    if (!assertImageAccess(filePath)) throw new Error('图像路径不属于当前数据集');
+    return imageUrl(filePath);
+  });
   ipcMain.handle('sam:prepare-image', (_event, value) => getSamService().prepareImage(value.imagePath));
   ipcMain.handle('sam:predict', (_event, value) => getSamService().predict(value));
   ipcMain.handle('mask:paint-polygon', async (_event, value) => {
-    const targetPath = value.maskPath || maskPathForPair(value.maskDir, value.pairName);
-    await paintPolygon({
-      existingMask: value.maskPath || null,
-      targetPath,
+    assertMaskAccess(value);
+    const target = await resolveMaskTarget(value);
+    await runMaskEdit(target, () => paintPolygon({
+      existingMask: target.sourcePath,
+      targetPath: target.targetPath,
       sourceSize: value.sourceSize,
       points: value.points,
       color: value.color,
       erase: Boolean(value.erase),
-    });
-    return { maskPath: targetPath, maskUrl: await imageUrl(targetPath) };
+    }));
+    return { maskPath: target.targetPath, maskUrl: await imageUrl(target.targetPath) };
   });
   ipcMain.handle('mask:erase-connected', async (_event, value) => {
-    const result = await eraseConnected(value);
-    return { ...result, maskUrl: await imageUrl(value.maskPath) };
+    assertMaskAccess(value);
+    const target = await resolveMaskTarget(value);
+    const result = await runMaskEdit(target, () => eraseConnected({
+      ...value,
+      maskPath: target.targetPath,
+      existingMask: target.sourcePath,
+    }), (edit) => edit.deletedPixels > 0);
+    return { ...result, maskUrl: await imageUrl(target.targetPath) };
   });
   ipcMain.handle('mask:replace-connected-color', async (_event, value) => {
-    const result = await replaceConnectedColor(value);
-    return { ...result, maskUrl: await imageUrl(value.maskPath) };
+    assertMaskAccess(value);
+    const target = await resolveMaskTarget(value);
+    const result = await runMaskEdit(target, () => replaceConnectedColor({
+      ...value,
+      maskPath: target.targetPath,
+      existingMask: target.sourcePath,
+    }), (edit) => edit.changedPixels > 0);
+    return { ...result, maskUrl: await imageUrl(target.targetPath) };
   });
   ipcMain.handle('mask:merge-binary', async (_event, value) => {
-    const targetPath = value.maskPath || maskPathForPair(value.maskDir, value.pairName);
-    const result = await mergeBinaryMask({
-      existingMask: value.maskPath || null,
-      targetPath,
+    assertMaskAccess(value);
+    const target = await resolveMaskTarget(value);
+    const result = await runMaskEdit(target, () => mergeBinaryMask({
+      existingMask: target.sourcePath,
+      targetPath: target.targetPath,
       sourceSize: value.sourceSize,
       mask: value.mask,
       maskSize: value.maskSize,
       color: value.color,
-    });
-    return { ...result, maskUrl: await imageUrl(targetPath) };
+    }), (edit) => Boolean(edit.changedPixels) || !target.sourcePath);
+    return { ...result, maskUrl: await imageUrl(target.targetPath) };
   });
-  ipcMain.handle('pair:delete', (_event, value) => deletePairToRecycle(value));
-  ipcMain.handle('pair:undo-delete', undoDelete);
-  ipcMain.handle('pair:permanent-delete', (_event, pair) => permanentDelete(pair));
+  ipcMain.handle('mask:stats', async (_event, value) => {
+    assertMaskAccess(value);
+    const maskPath = typeof value?.maskPath === 'string' ? value.maskPath : '';
+    if (!maskPath || !(await pathExists(maskPath))) throw new Error('当前图片没有 Mask');
+    const metadata = await sharp(maskPath).metadata();
+    const width = Number(metadata.width);
+    const height = Number(metadata.height);
+    if (!width || !height) throw new Error('Mask 尺寸无效');
+    const { data } = await loadRawMask(maskPath, { width, height });
+    return { maskPath, width, height, ...countMaskColors(data) };
+  });
+  ipcMain.handle('mask:stats:export', async (_event, value) => {
+    const csv = typeof value?.csv === 'string' ? value.csv : '';
+    if (!csv || csv.length > 8 * 1024 * 1024) throw new Error('统计内容无效');
+    const result = await dialog.showSaveDialog(mainWindow, {
+      title: '导出 Mask 统计',
+      defaultPath: value?.defaultName || 'mask_stats.csv',
+      filters: [{ name: 'CSV', extensions: ['csv'] }],
+    });
+    if (result.canceled || !result.filePath) return null;
+    await fs.writeFile(result.filePath, csv, 'utf8');
+    return result.filePath;
+  });
+  ipcMain.handle('mask:normalize', async (_event, value) => {
+    assertMaskAccess(value);
+    const target = await resolveMaskTarget(value);
+    if (!target.sourcePath) throw new Error('没有可转换的 Mask');
+    await fs.mkdir(path.dirname(target.targetPath), { recursive: true });
+    await runMaskEdit(target, async () => {
+      const { data, info } = await loadRawMask(target.sourcePath, value.sourceSize);
+      await saveRawMask(data, info, target.targetPath);
+      return { maskPath: target.targetPath };
+    });
+    return { maskPath: target.targetPath, maskUrl: await imageUrl(target.targetPath) };
+  });
+  ipcMain.handle('mask:undo', async (_event, value) => {
+    assertMaskAccess(value);
+    const target = await resolveMaskTarget(value);
+    const history = getMaskHistory();
+    const record = history.take(target.targetPath);
+    if (!record) return null;
+    try {
+      if (record.existedBefore) {
+        await fs.copyFile(record.snapshotPath, target.targetPath);
+        invalidateMaskCache(target.targetPath);
+        const maskUrl = await imageUrl(target.targetPath);
+        await history.discard(record);
+        return { maskPath: target.targetPath, maskUrl };
+      }
+      await removeFileWithRetry(target.targetPath);
+      invalidateMaskCache(target.targetPath);
+      const previous = record.previousMaskPath;
+      const maskUrl = previous && await pathExists(previous) ? await imageUrl(previous) : null;
+      await history.discard(record);
+      return { maskPath: maskUrl ? previous : null, maskUrl };
+    } catch (error) {
+      await history.commit(record);
+      throw error;
+    }
+  });
+  ipcMain.handle('pair:delete', (_event, value) => {
+    assertWorkspace(value);
+    assertPairAccess(value?.pair);
+    return deletePairToRecycle(value);
+  });
+  ipcMain.handle('pair:undo-delete', (_event, value) => {
+    assertWorkspace(value);
+    return undoDelete(value);
+  });
+  ipcMain.handle('pair:permanent-delete', (_event, pair) => {
+    assertPairAccess(pair);
+    return permanentDelete(pair);
+  });
   ipcMain.handle('pair:swap-files', async (_event, pair) => {
+    assertPairAccess(pair);
     await swapPairFiles(pair.beforePath, pair.afterPath);
     return serializePair(pair, `swap-${Date.now()}`);
   });
@@ -425,6 +844,9 @@ async function registerImageProtocol() {
       const token = url.pathname.replace(/^\//, '');
       const filePath = Buffer.from(token, 'base64url').toString('utf8');
       const extension = path.extname(filePath).toLowerCase();
+      if (!assertImageAccess(filePath)) {
+        return new Response('Not found', { status: 404, headers: { 'Content-Type': 'text/plain' } });
+      }
       const metadata = await sharp(filePath).metadata();
       const actualMime = IMAGE_MIME.get(`.${metadata.format}`) || IMAGE_MIME.get(extension) || 'application/octet-stream';
       const requiresConversion = ['.tif', '.tiff'].includes(extension);
@@ -453,16 +875,29 @@ if (!hasLock) {
 } else {
   app.on('second-instance', showWindow);
   app.whenReady().then(async () => {
+    process.on('uncaughtException', (error) => logError('uncaught-exception', error));
+    process.on('unhandledRejection', (error) => logError('unhandled-rejection', error));
     app.setAppUserModelId('com.dualtemporal.changeinspector');
+    getLogger().info('app-ready', {
+      version: app.getVersion(),
+      packaged: app.isPackaged,
+      userData: app.getPath('userData'),
+    });
+    await getMaskHistory().clear();
     await registerImageProtocol();
     registerIpc();
-    createWindow();
+    await createWindow();
     if (!process.argv.includes('--self-test')) createTray();
+  }).catch((error) => {
+    logError('app-startup-failed', error);
   });
 }
 
 app.on('activate', showWindow);
-app.on('before-quit', () => { quitting = true; });
+app.on('before-quit', () => {
+  quitting = true;
+  persistWindowState();
+});
 app.on('window-all-closed', () => { if (quitting) app.quit(); });
 
 module.exports = {

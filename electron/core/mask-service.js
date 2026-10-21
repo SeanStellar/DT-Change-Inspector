@@ -4,6 +4,66 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const sharp = require('sharp');
 
+const MASK_CACHE_MAX_ENTRIES = 2;
+const MASK_CACHE_MAX_BYTES = 256 * 1024 * 1024;
+const rawMaskCache = new Map();
+let rawMaskCacheBytes = 0;
+
+async function fileStamp(filePath) {
+  try {
+    const stat = await fs.stat(filePath);
+    return `${Math.round(stat.mtimeMs)}-${stat.size}`;
+  } catch {
+    return null;
+  }
+}
+
+function maskCacheKey(maskPath, stamp) {
+  return `${path.resolve(maskPath)}|${stamp}`;
+}
+
+function invalidateMaskCache(maskPath) {
+  if (!maskPath) return;
+  const resolved = path.resolve(maskPath);
+  for (const [key, entry] of rawMaskCache) {
+    if (entry.path === resolved) {
+      rawMaskCache.delete(key);
+      rawMaskCacheBytes -= entry.data.length;
+    }
+  }
+}
+
+function clearMaskCache() {
+  rawMaskCache.clear();
+  rawMaskCacheBytes = 0;
+}
+
+function trimMaskCache() {
+  while (rawMaskCache.size > 1
+    && (rawMaskCache.size > MASK_CACHE_MAX_ENTRIES || rawMaskCacheBytes > MASK_CACHE_MAX_BYTES)) {
+    const oldestKey = rawMaskCache.keys().next().value;
+    const entry = rawMaskCache.get(oldestKey);
+    rawMaskCache.delete(oldestKey);
+    rawMaskCacheBytes -= entry.data.length;
+  }
+}
+
+function rememberRawMask(key, maskPath, data, width, height) {
+  const resolved = path.resolve(maskPath);
+  let cachedData = data;
+  for (const entry of rawMaskCache.values()) {
+    if (entry.path !== resolved && entry.data === data) {
+      cachedData = Buffer.from(data);
+      break;
+    }
+  }
+  const existing = rawMaskCache.get(key);
+  if (existing) rawMaskCacheBytes -= existing.data.length;
+  rawMaskCache.set(key, { path: resolved, data: cachedData, width, height });
+  rawMaskCacheBytes += cachedData.length;
+  trimMaskCache();
+}
+
 function validateSize(size) {
   const width = Number(size?.width);
   const height = Number(size?.height);
@@ -52,54 +112,91 @@ function temporaryPath(target) {
   return path.join(parsed.dir, `.${parsed.name}.masktool_tmp${parsed.ext || '.png'}`);
 }
 
-async function basePipeline(existingMask, size) {
-  const { width, height } = validateSize(size);
-  if (existingMask) {
-    return sharp(existingMask)
-      .flatten({ background: { r: 0, g: 0, b: 0 } })
-      .resize(width, height, { fit: 'fill', kernel: sharp.kernel.nearest })
-      .removeAlpha();
-  }
-  return sharp({
-    create: { width, height, channels: 3, background: { r: 0, g: 0, b: 0 } },
-  });
-}
-
 async function paintPolygon({ existingMask, targetPath, sourceSize, points, color, erase = false }) {
   const { width, height } = validateSize(sourceSize);
   if (!Array.isArray(points) || points.length < 3) throw new Error('多边形至少需要 3 个点');
   const fill = erase ? '#000000' : validateColor(color);
-  const normalizedPoints = points.map((point) => {
-    const x = Math.max(0, Math.min(width - 1, Math.round(Number(point.x))));
-    const y = Math.max(0, Math.min(height - 1, Math.round(Number(point.y))));
-    return `${x},${y}`;
-  }).join(' ');
+  const normalized = points.map((point) => ({
+    x: Math.max(0, Math.min(width - 1, Math.round(Number(point.x)))),
+    y: Math.max(0, Math.min(height - 1, Math.round(Number(point.y)))),
+  }));
+  const minX = Math.min(...normalized.map((point) => point.x));
+  const minY = Math.min(...normalized.map((point) => point.y));
+  const maxX = Math.max(...normalized.map((point) => point.x));
+  const maxY = Math.max(...normalized.map((point) => point.y));
+  const boxWidth = Math.max(1, maxX - minX + 1);
+  const boxHeight = Math.max(1, maxY - minY + 1);
+  const svgPoints = normalized
+    .map((point) => `${point.x - minX},${point.y - minY}`)
+    .join(' ');
   const svg = Buffer.from(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">` +
-    `<polygon points="${normalizedPoints}" fill="${fill}" shape-rendering="crispEdges"/></svg>`,
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${boxWidth}" height="${boxHeight}">` +
+    `<polygon points="${svgPoints}" fill="${fill}" shape-rendering="crispEdges"/></svg>`,
   );
-  await fs.mkdir(path.dirname(targetPath), { recursive: true });
-  const temporary = temporaryPath(targetPath);
-  try {
-    const base = await basePipeline(existingMask, { width, height });
-    const output = base.composite([{ input: svg, blend: 'over' }]);
-    await encodeForTarget(output, targetPath).toFile(temporary);
-    await replaceAtomic(temporary, targetPath);
-  } finally {
-    await fs.rm(temporary, { force: true }).catch(() => {});
+  const base = existingMask
+    ? await loadMaskForWrite(existingMask, { width, height }, targetPath)
+    : { data: Buffer.alloc(width * height * 3), info: { width, height, channels: 3 } };
+  const { data: region, info: regionInfo } = await sharp(base.data, {
+    raw: { width, height, channels: 3 },
+  })
+    .extract({ left: minX, top: minY, width: boxWidth, height: boxHeight })
+    .composite([{ input: svg, blend: 'over' }])
+    .removeAlpha()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  const channels = regionInfo.channels;
+  if (channels !== 3) throw new Error(`Mask 合成通道数异常：${channels}`);
+  const rowBytes = boxWidth * channels;
+  for (let y = 0; y < boxHeight; y += 1) {
+    region.copy(
+      base.data,
+      ((minY + y) * width + minX) * 3,
+      y * rowBytes,
+      (y + 1) * rowBytes,
+    );
   }
+  await fs.mkdir(path.dirname(targetPath), { recursive: true });
+  await saveRawMask(base.data, { width, height, channels: 3 }, targetPath);
   return targetPath;
 }
 
 async function loadRawMask(maskPath, sourceSize) {
   const { width, height } = validateSize(sourceSize);
+  const stamp = await fileStamp(maskPath);
+  const key = stamp ? maskCacheKey(maskPath, stamp) : null;
+  if (key) {
+    const cached = rawMaskCache.get(key);
+    if (cached) {
+      rawMaskCache.delete(key);
+      rawMaskCache.set(key, cached);
+      if (cached.width === width && cached.height === height) {
+        return { data: cached.data, info: { width, height, channels: 3 } };
+      }
+      const resized = await sharp(cached.data, {
+        raw: { width: cached.width, height: cached.height, channels: 3 },
+      })
+        .resize(width, height, { fit: 'fill', kernel: sharp.kernel.nearest })
+        .raw()
+        .toBuffer();
+      return { data: resized, info: { width, height, channels: 3 } };
+    }
+  }
   const { data, info } = await sharp(maskPath)
     .flatten({ background: { r: 0, g: 0, b: 0 } })
     .resize(width, height, { fit: 'fill', kernel: sharp.kernel.nearest })
     .removeAlpha()
     .raw()
     .toBuffer({ resolveWithObject: true });
+  if (key) rememberRawMask(key, maskPath, data, width, height);
   return { data, info: { ...info, width, height, channels: 3 } };
+}
+
+async function loadMaskForWrite(maskPath, sourceSize, targetPath) {
+  const loaded = await loadRawMask(maskPath, sourceSize);
+  if (targetPath && path.resolve(maskPath) !== path.resolve(targetPath)) {
+    return { data: Buffer.from(loaded.data), info: loaded.info };
+  }
+  return loaded;
 }
 
 function replaceConnectedRaw(data, width, height, startX, startY, replacement) {
@@ -161,22 +258,32 @@ async function saveRawMask(data, info, targetPath) {
     const pipeline = sharp(data, { raw: { width: info.width, height: info.height, channels: 3 } });
     await encodeForTarget(pipeline, targetPath).toFile(temporary);
     await replaceAtomic(temporary, targetPath);
+  } catch (error) {
+    invalidateMaskCache(targetPath);
+    throw error;
   } finally {
     await fs.rm(temporary, { force: true }).catch(() => {});
   }
+  const stamp = await fileStamp(targetPath);
+  if (stamp) {
+    invalidateMaskCache(targetPath);
+    rememberRawMask(maskCacheKey(targetPath, stamp), targetPath, data, info.width, info.height);
+  }
 }
 
-async function eraseConnected({ maskPath, sourceSize, point }) {
-  const { data, info } = await loadRawMask(maskPath, sourceSize);
+async function eraseConnected({ maskPath, existingMask = null, sourceSize, point }) {
+  const sourcePath = existingMask || maskPath;
+  const { data, info } = await loadMaskForWrite(sourcePath, sourceSize, maskPath);
   const deletedPixels = eraseConnectedRaw(data, info.width, info.height, point.x, point.y);
   if (deletedPixels) await saveRawMask(data, info, maskPath);
   return { maskPath, deletedPixels };
 }
 
-async function replaceConnectedColor({ maskPath, sourceSize, point, color }) {
+async function replaceConnectedColor({ maskPath, existingMask = null, sourceSize, point, color }) {
   const normalized = validateColor(color);
   const replacement = [1, 3, 5].map((index) => parseInt(normalized.slice(index, index + 2), 16));
-  const { data, info } = await loadRawMask(maskPath, sourceSize);
+  const sourcePath = existingMask || maskPath;
+  const { data, info } = await loadMaskForWrite(sourcePath, sourceSize, maskPath);
   const result = replaceConnectedRaw(data, info.width, info.height, point.x, point.y, replacement);
   if (result.changedPixels) await saveRawMask(data, info, maskPath);
   return { maskPath, replacedPixels: result.changedPixels, alreadySelected: result.alreadySelected };
@@ -191,7 +298,7 @@ async function mergeBinaryMask({ existingMask, targetPath, sourceSize, mask, mas
   }
   const replacement = [1, 3, 5].map((index) => parseInt(normalized.slice(index, index + 2), 16));
   const base = existingMask
-    ? await loadRawMask(existingMask, { width, height })
+    ? await loadMaskForWrite(existingMask, { width, height }, targetPath)
     : { data: Buffer.alloc(width * height * 3), info: { width, height, channels: 3 } };
   let changedPixels = 0;
   for (let y = 0; y < height; y += 1) {
@@ -217,8 +324,10 @@ async function mergeBinaryMask({ existingMask, targetPath, sourceSize, mask, mas
 }
 
 module.exports = {
+  clearMaskCache,
   eraseConnected,
   eraseConnectedRaw,
+  invalidateMaskCache,
   loadRawMask,
   mergeBinaryMask,
   paintPolygon,

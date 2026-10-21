@@ -1,13 +1,22 @@
 'use strict';
 
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('desktopAPI', {
   chooseDirectory: (options) => ipcRenderer.invoke('dialog:choose-directory', options),
+  getPathForFile: (file) => webUtils.getPathForFile(file),
+  webUtilsAvailable: () => typeof webUtils?.getPathForFile === 'function',
+  suggestMaskDir: (value) => ipcRenderer.invoke('paths:suggest-mask-dir', value),
+  detectDataset: (value) => ipcRenderer.invoke('paths:detect-dataset', value),
+  logRenderer: (level, message, details) => ipcRenderer.send('log:renderer', { level, message, details }),
   loadSettings: () => ipcRenderer.invoke('settings:load'),
   saveSettings: (value) => ipcRenderer.invoke('settings:save', value),
   loadLabels: () => ipcRenderer.invoke('labels:load'),
   saveLabels: (value) => ipcRenderer.invoke('labels:save', value),
+  exportLabels: () => ipcRenderer.invoke('labels:export'),
+  importLabels: () => ipcRenderer.invoke('labels:import'),
+  loadReview: (value) => ipcRenderer.invoke('review:load', value),
+  saveReview: (value) => ipcRenderer.invoke('review:save', value),
   loadPairs: (value) => ipcRenderer.invoke('pairs:load', value),
   imageMetadata: (filePath) => ipcRenderer.invoke('image:metadata', filePath),
   imageUrl: (filePath) => ipcRenderer.invoke('image:url', filePath),
@@ -17,8 +26,12 @@ contextBridge.exposeInMainWorld('desktopAPI', {
   mergeBinaryMask: (value) => ipcRenderer.invoke('mask:merge-binary', value),
   eraseConnected: (value) => ipcRenderer.invoke('mask:erase-connected', value),
   replaceConnectedColor: (value) => ipcRenderer.invoke('mask:replace-connected-color', value),
+  normalizeMask: (value) => ipcRenderer.invoke('mask:normalize', value),
+  maskStats: (value) => ipcRenderer.invoke('mask:stats', value),
+  exportMaskStats: (value) => ipcRenderer.invoke('mask:stats:export', value),
+  undoMaskEdit: (value) => ipcRenderer.invoke('mask:undo', value),
   deletePair: (value) => ipcRenderer.invoke('pair:delete', value),
-  undoDelete: () => ipcRenderer.invoke('pair:undo-delete'),
+  undoDelete: (value) => ipcRenderer.invoke('pair:undo-delete', value),
   permanentDelete: (pair) => ipcRenderer.invoke('pair:permanent-delete', pair),
   swapPairFiles: (pair) => ipcRenderer.invoke('pair:swap-files', pair),
   showApp: () => ipcRenderer.invoke('app:show'),

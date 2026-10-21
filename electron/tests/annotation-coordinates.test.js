@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const { canvasPointToImage, panForZoomAtPoint } = require('../core/annotation-coordinates');
+const { canvasBackingSize, canvasPointToImage, panForZoomAtPoint } = require('../core/annotation-coordinates');
 
 const transform = {
   clip: { x: 0, y: 0, width: 200, height: 200 },
@@ -35,6 +35,14 @@ test('coordinate helper and renderer binding coexist as classic scripts', () => 
     'const { canvasPointToImage, panForZoomAtPoint } = window.annotationCoordinates;',
     context,
   ));
+});
+
+test('canvas backing size honors 100/125/150/200 percent Windows scaling', () => {
+  assert.deepEqual(canvasBackingSize(1525, 837, 1), { width: 1525, height: 837 });
+  assert.deepEqual(canvasBackingSize(1525, 837, 1.25), { width: 1906, height: 1046 });
+  assert.deepEqual(canvasBackingSize(1525, 837, 1.5), { width: 2288, height: 1256 });
+  assert.deepEqual(canvasBackingSize(1525, 837, 2), { width: 3050, height: 1674 });
+  assert.deepEqual(canvasBackingSize(0, 0, 0), { width: 1, height: 1 });
 });
 
 test('pointer anchor stays at the same canvas location when zooming in and out', () => {

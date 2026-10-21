@@ -6,6 +6,16 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.tif', '.tiff', '.bmp', '.webp']);
+const LOSSLESS_MASK_EXTENSIONS = new Set(['.png', '.tif', '.tiff', '.webp']);
+
+function isLosslessMaskPath(filePath) {
+  return LOSSLESS_MASK_EXTENSIONS.has(path.extname(filePath).toLowerCase());
+}
+
+function losslessMaskPath(filePath) {
+  const parsed = path.parse(filePath);
+  return path.join(parsed.dir, `${parsed.name}.png`);
+}
 
 async function imageFiles(directory) {
   if (!directory) return [];
@@ -19,34 +29,79 @@ async function imageFiles(directory) {
   }
 }
 
-async function findPairs(beforeDir, afterDir, maskDir) {
+async function scanPairs(beforeDir, afterDir, maskDir) {
   const [beforeFiles, afterFiles, maskFiles] = await Promise.all([
     imageFiles(beforeDir), imageFiles(afterDir), imageFiles(maskDir),
   ]);
-  const before = new Map(beforeFiles.map((file) => [path.basename(file), file]));
-  const after = new Map(afterFiles.map((file) => [path.basename(file), file]));
-  const maskByName = new Map(maskFiles.map((file) => [path.basename(file), file]));
+  const beforeByName = new Map();
+  for (const file of beforeFiles) {
+    const name = path.basename(file);
+    const key = name.toLowerCase();
+    if (!beforeByName.has(key)) beforeByName.set(key, { name, path: file });
+  }
+  const afterEntries = afterFiles
+    .map((file) => ({ name: path.basename(file), path: file }))
+    .sort((left, right) => left.name.localeCompare(right.name, 'zh-CN'));
+  const maskByName = new Map(maskFiles.map((file) => [path.basename(file).toLowerCase(), file]));
   const maskByStem = new Map();
-  for (const file of maskFiles.sort()) {
-    const stem = path.parse(file).name;
-    if (!maskByStem.has(stem)) maskByStem.set(stem, file);
+  for (const file of maskFiles) {
+    const stem = path.parse(file).name.toLowerCase();
+    if (!maskByStem.has(stem)) maskByStem.set(stem, []);
+    maskByStem.get(stem).push(file);
+  }
+  for (const files of maskByStem.values()) {
+    files.sort((left, right) => Number(isLosslessMaskPath(right)) - Number(isLosslessMaskPath(left))
+      || left.localeCompare(right));
   }
 
-  const names = [...after.keys()].filter((name) => before.has(name)).sort((a, b) => a.localeCompare(b, 'zh-CN'));
-  return names.map((name) => {
-    const stem = path.parse(name).name;
-    let maskPath = maskByName.get(name) || null;
-    if (!maskPath) {
-      const aliases = [stem, `${stem}_mask`, `${stem}-mask`, `${stem}_label`, `${stem}-label`, `mask_${stem}`];
-      for (const alias of aliases) {
-        if (maskByStem.has(alias)) {
-          maskPath = maskByStem.get(alias);
-          break;
-        }
-      }
-    }
-    return { name, beforePath: before.get(name), afterPath: after.get(name), maskPath };
-  });
+  const pairs = [];
+  const matchedBefore = new Set();
+  for (const after of afterEntries) {
+    const key = after.name.toLowerCase();
+    const before = beforeByName.get(key);
+    if (!before) continue;
+    matchedBefore.add(key);
+    const stem = path.parse(after.name).name.toLowerCase();
+    const aliases = [`${stem}`, `${stem}_mask`, `${stem}-mask`, `${stem}_label`, `${stem}-label`, `mask_${stem}`];
+    const candidates = [];
+    const exact = maskByName.get(key);
+    if (exact) candidates.push(exact);
+    for (const alias of aliases) candidates.push(...(maskByStem.get(alias) || []));
+    const unique = [...new Set(candidates)];
+    const maskPath = unique.sort((left, right) => Number(isLosslessMaskPath(right)) - Number(isLosslessMaskPath(left)))[0] || null;
+    pairs.push({
+      name: after.name,
+      beforePath: before.path,
+      afterPath: after.path,
+      maskPath,
+    });
+  }
+
+  const onlyBefore = [...beforeByName.entries()]
+    .filter(([key]) => !matchedBefore.has(key))
+    .map(([, item]) => item.name)
+    .sort((left, right) => left.localeCompare(right, 'zh-CN'));
+  const onlyAfter = afterEntries
+    .filter((item) => !beforeByName.has(item.name.toLowerCase()))
+    .map((item) => item.name);
+
+  return {
+    pairs,
+    summary: {
+      beforeCount: beforeFiles.length,
+      afterCount: afterFiles.length,
+      maskCount: maskFiles.length,
+      pairedCount: pairs.length,
+      onlyBeforeCount: onlyBefore.length,
+      onlyAfterCount: onlyAfter.length,
+      onlyBeforeSample: onlyBefore.slice(0, 20),
+      onlyAfterSample: onlyAfter.slice(0, 20),
+    },
+  };
+}
+
+async function findPairs(beforeDir, afterDir, maskDir) {
+  return (await scanPairs(beforeDir, afterDir, maskDir)).pairs;
 }
 
 async function pathExists(filePath) {
@@ -61,7 +116,25 @@ async function pathExists(filePath) {
 
 function maskPathForPair(maskDir, pairName) {
   if (!maskDir) throw new Error('Mask 保存目录不能为空');
-  return path.join(maskDir, path.basename(pairName));
+  return path.join(maskDir, `${path.parse(path.basename(pairName)).name}.png`);
+}
+
+async function resolveMaskTarget({ maskPath, maskDir, pairName }) {
+  const requested = maskPath || maskPathForPair(maskDir, pairName);
+  if (isLosslessMaskPath(requested)) {
+    return {
+      sourcePath: (await pathExists(requested)) ? requested : null,
+      targetPath: requested,
+    };
+  }
+  const targetPath = losslessMaskPath(requested);
+  if (await pathExists(targetPath)) {
+    return { sourcePath: targetPath, targetPath };
+  }
+  return {
+    sourcePath: (await pathExists(requested)) ? requested : null,
+    targetPath,
+  };
 }
 
 async function uniqueDestination(targetPath) {
@@ -74,20 +147,7 @@ async function uniqueDestination(targetPath) {
   throw new Error('无法创建唯一删除目标路径');
 }
 
-async function swapPairFiles(beforePath, afterPath) {
-  if (!beforePath || !afterPath) throw new Error('A、B 文件路径不能为空');
-  const resolvedBefore = path.resolve(beforePath);
-  const resolvedAfter = path.resolve(afterPath);
-  if (resolvedBefore.toLowerCase() === resolvedAfter.toLowerCase()) {
-    throw new Error('A、B 指向同一个文件，无法互换');
-  }
-  if (path.basename(resolvedBefore) !== path.basename(resolvedAfter)) {
-    throw new Error('只能互换文件名完全相同的 A、B 文件');
-  }
-
-  const [beforeStat, afterStat] = await Promise.all([fs.stat(resolvedBefore), fs.stat(resolvedAfter)]);
-  if (!beforeStat.isFile() || !afterStat.isFile()) throw new Error('A、B 路径必须都是文件');
-
+async function swapPairFilesByCopy(resolvedBefore, resolvedAfter, beforeStat, afterStat) {
   const token = `${process.pid}-${randomUUID()}`;
   const beforeBackup = path.join(path.dirname(resolvedBefore), `.${path.basename(resolvedBefore)}.${token}.swap-backup`);
   const afterBackup = path.join(path.dirname(resolvedAfter), `.${path.basename(resolvedAfter)}.${token}.swap-backup`);
@@ -128,4 +188,64 @@ async function swapPairFiles(beforePath, afterPath) {
   return { beforePath: resolvedBefore, afterPath: resolvedAfter };
 }
 
-module.exports = { IMAGE_EXTENSIONS, findPairs, imageFiles, maskPathForPair, pathExists, swapPairFiles, uniqueDestination };
+async function swapPairFiles(beforePath, afterPath) {
+  if (!beforePath || !afterPath) throw new Error('A、B 文件路径不能为空');
+  const resolvedBefore = path.resolve(beforePath);
+  const resolvedAfter = path.resolve(afterPath);
+  if (resolvedBefore.toLowerCase() === resolvedAfter.toLowerCase()) {
+    throw new Error('A、B 指向同一个文件，无法互换');
+  }
+  if (path.basename(resolvedBefore) !== path.basename(resolvedAfter)) {
+    throw new Error('只能互换文件名完全相同的 A、B 文件');
+  }
+
+  const [beforeStat, afterStat] = await Promise.all([fs.stat(resolvedBefore), fs.stat(resolvedAfter)]);
+  if (!beforeStat.isFile() || !afterStat.isFile()) throw new Error('A、B 路径必须都是文件');
+
+  const token = `${process.pid}-${randomUUID()}`;
+  const temporary = path.join(
+    path.dirname(resolvedBefore),
+    `.${path.basename(resolvedBefore)}.${token}.swap-tmp`,
+  );
+  try {
+    await fs.rename(resolvedBefore, temporary);
+  } catch (error) {
+    throw new Error(`A、B 原始文件互换失败：${error.message}`);
+  }
+  try {
+    try {
+      await fs.rename(resolvedAfter, resolvedBefore);
+    } catch (error) {
+      await fs.rename(temporary, resolvedBefore).catch(() => {});
+      if (error.code === 'EXDEV') {
+        return swapPairFilesByCopy(resolvedBefore, resolvedAfter, beforeStat, afterStat);
+      }
+      throw error;
+    }
+    try {
+      await fs.rename(temporary, resolvedAfter);
+    } catch (error) {
+      await fs.rename(resolvedBefore, resolvedAfter).catch(() => {});
+      await fs.rename(temporary, resolvedBefore).catch(() => {});
+      throw error;
+    }
+  } catch (error) {
+    throw new Error(`A、B 原始文件互换失败：${error.message}`);
+  }
+  return { beforePath: resolvedBefore, afterPath: resolvedAfter };
+}
+
+module.exports = {
+  IMAGE_EXTENSIONS,
+  LOSSLESS_MASK_EXTENSIONS,
+  findPairs,
+  imageFiles,
+  isLosslessMaskPath,
+  losslessMaskPath,
+  maskPathForPair,
+  pathExists,
+  resolveMaskTarget,
+  scanPairs,
+  swapPairFiles,
+  uniqueDestination,
+};

@@ -4,7 +4,7 @@
 
 **一款用于双时相遥感影像变化检查的桌面工具 —— 闪烁对比、多颜色 Mask 标注、离线 AI 辅助圈选。**
 
-[![Version](https://img.shields.io/badge/version-3.3.4-blue)](../../releases)
+[![Version](https://img.shields.io/badge/version-3.6.5-blue)](../../releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-lightgrey)](../../releases)
 [![Built with](https://img.shields.io/badge/Electron-43%20%2B%20MobileSAM%20ONNX-9cf)](https://github.com/ChaoningZhang/MobileSAM)
@@ -33,7 +33,7 @@
 - **256 个标签**，每个标签可自定义名称、颜色和**快捷键**（单键或 F1、Ctrl+Alt+1 这类组合键）
 - 多边形标注（`Q`），带辅助虚线和边缘吸附；Enter 或右键保存，`Backspace` 撤回上一个点
 - 按颜色删除同色连通区域（`E`），`Shift`+点击可绘制删除多边形
-- 标签体系保存在 `mask_labels.json`；安装目录无写入权限时自动回退到用户配置目录
+- 标签体系保存在当前用户配置目录的 `mask_labels.json`；安装包内的文件仅作首次种子，升级不会覆盖自定义标签
 
 **AI 辅助圈选（MobileSAM，离线）**
 - 内置 MobileSAM ONNX 模型（encoder + 量化 decoder），通过 `onnxruntime-node` 本机推理 —— 不需要 Python、显卡，不上传图片
@@ -42,38 +42,57 @@
 - SAM 只负责按点击提示圈轮廓，是否属于真实变化仍由人工判断
 
 **安全的数据工作流**
-- `Delete` 将当前 A/B/Mask 图片组移入 `deleted_pairs/` 回收目录，`U`/`Ctrl+Z` 可撤销；`Shift+Delete` 二次确认后彻底删除
-- Mask 与 A/B 图片同名保存，不会错位
+- `Delete` 将当前 A/B/Mask 图片组移入 `deleted_pairs/` 回收目录；`U` 可撤销删除，应用重启后仍可恢复
+- `Ctrl+Z` 撤销当前图片在当前会话内最近一次 Mask 修改；没有 Mask 记录时回退为撤销删除
+- `Shift+Delete` 二次确认后彻底删除
+- Mask 使用与 A/B 相同的主干名，并以无损 PNG 保存；旧 JPG/BMP Mask 在首次编辑时自动转存为 PNG
+
+**生产进度与辅助工具**
+- 数据集根目录保存 `review_state.json`；状态栏显示已标注/已检查数量；`N` 跳到下一张未处理图片，`M` 标记或取消“已检查/无变化”
+- 载入摘要显示 A/B/Mask 文件数和未配对数量；自动识别同级 Mask 目录；支持最近数据集和拖拽数据集根目录载入
+- 标签配置可导入/导出；修改标签颜色会提示已有 Mask 不会自动改色
+- 当前 Mask 可按标签统计像素数并导出 CSV，调色板外颜色会单独列出
+- 记住窗口大小/位置；托盘菜单可直接打开本地日志目录
 
 **面向 4K 影像的性能设计**
 - 快速翻页只渲染最终停留帧，渲染可取消；交互时使用轻量预览，停下后自动恢复原始清晰度和精确 Mask 颜色
-- 最近解码的图片按 LRU 策略缓存，连续翻页不会无限占用内存
-- Mask 保存和大面积连通区域删除在主进程异步完成，处理期间界面保持可查看
+- Mask 填充层和红色边界层按视图缓存，闪烁、透明度调整和 Mask 开关直接复用，不再逐像素重算
+- 最近解码的图片按 384MB 字节预算 LRU 缓存（包含预览 bitmap），大数据集下内存保持有界
+- Mask 编辑使用主进程 raw Mask 缓存和包围盒局部合成；大面积连通区域删除异步执行
+- canvas 按 devicePixelRatio 渲染，Windows 125%/150%/200% 缩放下影像和标注更清晰
+- SAM 预览和 IPC 使用模型分辨率 Mask，不再展开到原始大图尺寸
 
 ## 数据目录约定
 
 ```
 dataset/
-├─ A/        # 第一时相图片
-├─ B/        # 第二时相图片（与 A/ 同名配对）
-└─ Mask/     # 输出 Mask（与 A/B 同名）
+├─ A/                 # 第一时相图片
+├─ B/                 # 第二时相图片（与 A/ 同名配对）
+├─ Mask/              # 输出 Mask（与 A/B 同主干，无损 PNG）
+├─ review_state.json  # 已检查/无变化状态（可选，自动生成）
+└─ deleted_pairs/     # 回收目录与 manifest.json（删除后生成）
 ```
 
 支持格式：`png`、`jpg`、`jpeg`、`tif`、`tiff`、`bmp`、`webp`。
 旧版本的 Mask 目录和 `mask_labels.json` 可直接继续使用，无需转换。
+A、B 尺寸不一致时，标注限制在 A 时相，避免 Mask 网格被静默拉伸。
 
 ### Mask 格式规则
 
 - 标签颜色就是写入 Mask 的实际 RGB 类别值。
+- 新建 Mask 始终写无损 PNG，即使原图是 `.jpg`（`tile.jpg` → `Mask/tile.png`）。
+- 旧 `.jpg`/`.jpeg`/`.bmp` Mask 会在首次编辑时转存为无损 PNG，原文件保留。
+- 已有 Mask 与 A 图像尺寸不一致时，程序会先询问，确认后才按 A 的网格最近邻缩放。
 - 未标注背景始终为纯黑 `(0, 0, 0)`。
 - 界面上的红色轮廓仅用于查看，不会写入 Mask 文件。
 - 纯白色等任何非黑色标签均可正常标注。
+- 旧 JPEG Mask 可能存在历史有损写入造成的颜色偏差；可先运行 `pnpm mask:convert <Mask目录> --dry-run` 审计，再去掉 `--dry-run` 重写为精确颜色 PNG。
 
 ## 快速开始
 
 ### 普通用户
 
-从 [Releases](../../releases) 页面下载最新安装包（NSIS，含模型约 155 MB），按向导完成安装。程序启动后自动最大化；点右上角 X 是隐藏到系统托盘，右键托盘图标选择"彻底退出"才会真正退出。
+从 [Releases](../../releases) 页面下载最新安装包（NSIS，含模型约 141 MB），按向导完成安装。首次启动自动最大化，之后记住上次窗口大小和位置；点右上角 X 是隐藏到系统托盘，右键托盘图标选择“彻底退出”才会真正退出。
 
 ### 开发者
 
@@ -91,6 +110,8 @@ pnpm start
 ```bash
 pnpm test         # Node 单元测试
 pnpm test:smoke   # 应用内自检
+pnpm mask:convert <Mask目录> --dry-run  # 审计调色板
+pnpm mask:convert <Mask目录>            # 旧 JPG/BMP Mask 批量转 PNG
 pnpm build        # 构建 Windows NSIS 安装包 -> release/
 ```
 
@@ -108,6 +129,8 @@ pnpm build        # 构建 Windows NSIS 安装包 -> release/
 |------|------|
 | `A` / `←` | 上一张 |
 | `D` / `→` | 下一张（快速翻页只渲染最终停留帧） |
+| `N` | 跳到下一张未标注/未检查图片 |
+| `M` | 标记或取消当前图片的检查状态 |
 | `空格` / `Tab` | 切换前后时相 |
 | `B` | 闪烁 A/B |
 | `V` | 左右对比 |
@@ -119,7 +142,8 @@ pnpm build        # 构建 Windows NSIS 安装包 -> release/
 | `F` | AI 圈选（MobileSAM） |
 | `Delete` | 移动到 deleted_pairs |
 | `Shift+Delete` | 彻底删除（二次确认） |
-| `U` / `Ctrl+Z` | 撤销删除 |
+| `U` | 撤销最近一次删除 |
+| `Ctrl+Z` | 撤销当前会话内最近一次 Mask 修改；没有时回退为撤销删除 |
 | `R` / `0` | 重置视图 |
 | `+` / `-` / 滚轮 | 缩放 |
 | 中键拖动 | 平移 |
@@ -134,9 +158,11 @@ pnpm build        # 构建 Windows NSIS 安装包 -> release/
 ```
 ├─ electron/              # Electron 应用
 │  ├─ main.js             # 主进程：窗口、托盘、对话框、Mask 读写
-│  ├─ core/               # pairs / labels / mask-service / sam-service / settings / coordinates
+│  ├─ core/               # pairs / labels / shortcuts / mask-service / review / logger / window-state
 │  ├─ models/             # MobileSAM ONNX 权重与许可（已入库）
 │  └─ tests/              # node --test 单元测试
+├─ .github/workflows/     # CI：单元测试 + Electron 自检
+├─ scripts/convert-masks.js # Mask 调色板审计 / 旧格式批量转换
 ├─ pair_change_viewer.py  # 遗留 tkinter 版本（v2.x），保留备查
 ├─ mask_core.py           # Python 侧共享 Mask 逻辑（pytest）
 ├─ mask_labels.json       # 默认 256 标签调色板

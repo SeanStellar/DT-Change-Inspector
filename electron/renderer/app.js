@@ -1,7 +1,20 @@
 'use strict';
 
 const api = window.desktopAPI;
-const { canvasPointToImage, panForZoomAtPoint } = window.annotationCoordinates;
+const { canvasBackingSize, canvasPointToImage, panForZoomAtPoint } = window.annotationCoordinates;
+
+window.addEventListener('error', (event) => {
+  api.logRenderer?.('error', event.message || 'renderer-error', {
+    source: event.filename || '',
+    line: event.lineno || 0,
+    column: event.colno || 0,
+  });
+});
+window.addEventListener('unhandledrejection', (event) => {
+  api.logRenderer?.('error', 'unhandled-rejection', {
+    reason: String(event.reason?.stack || event.reason || ''),
+  });
+});
 const canvas = document.getElementById('image-canvas');
 const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
 const annotationCanvas = document.getElementById('annotation-canvas');
@@ -19,9 +32,15 @@ const maskScratch = document.createElement('canvas');
 const maskScratchContext = maskScratch.getContext('2d', { willReadFrequently: true });
 const samScratch = document.createElement('canvas');
 const samScratchContext = samScratch.getContext('2d');
+let samPreviewMask = null;
+let samPreviewColor = '';
+let samPreviewSizeKey = '';
+let samPreviewBuilds = 0;
 const MASK_ROWS_PER_CHUNK = 192;
 const PREVIEW_MAX_DIMENSION = 1920;
 const NAVIGATION_RENDER_INTERVAL_MS = 100;
+const IMAGE_CACHE_BUDGET_BYTES = 384 * 1024 * 1024;
+const IMAGE_CACHE_MAX_ENTRIES = 24;
 
 const elements = {
   beforePath: document.getElementById('before-path'),
@@ -35,12 +54,48 @@ const elements = {
   pinLabel: document.getElementById('pin-label'),
   maskOpacity: document.getElementById('mask-opacity'),
   maskOpacityValue: document.getElementById('mask-opacity-value'),
+  fillSummary: document.getElementById('fill-summary'),
+  fillButton: document.getElementById('fill-button'),
+  fillPopover: document.getElementById('fill-popover'),
   blinkSpeed: document.getElementById('blink-speed'),
+  blinkSpeedSummary: document.getElementById('blink-speed-summary'),
+  blinkSpeedButton: document.getElementById('blink-speed-button'),
+  blinkSpeedPopover: document.getElementById('blink-speed-popover'),
+  moreButton: document.getElementById('more-button'),
+  morePopover: document.getElementById('more-popover'),
+  recentDatasets: document.getElementById('recent-datasets'),
+  statsPanel: document.getElementById('stats-panel'),
+  statsSubtitle: document.getElementById('stats-subtitle'),
+  statsList: document.getElementById('stats-list'),
+  statsTotal: document.getElementById('stats-total'),
 };
 
 const buttons = Object.fromEntries(
   [...document.querySelectorAll('[data-action]')].map((button) => [button.dataset.action, button]),
 );
+
+const toolPopovers = [
+  { button: elements.fillButton, panel: elements.fillPopover },
+  { button: elements.blinkSpeedButton, panel: elements.blinkSpeedPopover },
+  { button: elements.moreButton, panel: elements.morePopover },
+];
+
+function closeToolPopovers(except = null) {
+  for (const item of toolPopovers) {
+    if (item.panel === except) continue;
+    item.panel.hidden = true;
+    item.button?.setAttribute('aria-expanded', 'false');
+  }
+}
+
+function toggleToolPopover(item) {
+  const willOpen = item.panel.hidden;
+  closeToolPopovers();
+  if (willOpen) {
+    item.panel.hidden = false;
+    item.button?.setAttribute('aria-expanded', 'true');
+  }
+}
 
 const state = {
   settings: { beforeDir: '', afterDir: '', maskDir: '' },
@@ -60,6 +115,7 @@ const state = {
   annotationCursor: null,
   annotationTransformIndex: null,
   samMask: null,
+  samMaskSize: null,
   samScore: 0,
   samRequestId: 0,
   zoom: 1,
@@ -78,56 +134,33 @@ const state = {
   lastRenderedIndex: null,
   lastRenderError: '',
   lastDeletedIndex: null,
+  lastUndoType: null,
+  sizeCheck: null,
+  sizeCheckPromise: null,
+  sizeWarningKey: '',
+  reviewEntries: {},
+  reviewPath: '',
+  reviewSaving: false,
+  loadSummary: null,
+  statsRows: [],
+  statsMeta: null,
 };
 
 const imageCache = new Map();
+let imageCacheBytes = 0;
+let imageCacheHits = 0;
+let imageCacheMisses = 0;
+const MASK_OVERLAY_CACHE_MAX = 2;
+const maskOverlayCache = new Map();
+let maskOverlayBuilds = 0;
 let toastTimer = null;
 let renderFrame = null;
 let renderSettleTimer = null;
 let navigationRenderTimer = null;
 let prefetchHandle = null;
 
-function normalizeShortcut(value) {
-  if (typeof value !== 'string') return '';
-  const aliases = new Map([
-    ['CONTROL', 'Ctrl'], ['CTRL', 'Ctrl'], ['ALT', 'Alt'], ['SHIFT', 'Shift'],
-    ['META', 'Meta'], ['COMMAND', 'Meta'], ['CMD', 'Meta'], ['SPACE', 'Space'],
-    ['SPACEBAR', 'Space'], ['ESC', 'Escape'], ['DEL', 'Delete'], ['RETURN', 'Enter'],
-    ['ARROWLEFT', 'ArrowLeft'], ['ARROWRIGHT', 'ArrowRight'],
-    ['ARROWUP', 'ArrowUp'], ['ARROWDOWN', 'ArrowDown'],
-  ]);
-  const modifiers = [];
-  let key = '';
-  for (const raw of value.split('+').map((part) => part.trim()).filter(Boolean)) {
-    const normalized = aliases.get(raw.toUpperCase())
-      || (raw.length === 1 || /^f\d{1,2}$/i.test(raw) ? raw.toUpperCase() : raw);
-    if (['Ctrl', 'Alt', 'Shift', 'Meta'].includes(normalized)) {
-      if (!modifiers.includes(normalized)) modifiers.push(normalized);
-    } else key = normalized;
-  }
-  if (!key) return '';
-  const order = ['Ctrl', 'Alt', 'Shift', 'Meta'];
-  modifiers.sort((a, b) => order.indexOf(a) - order.indexOf(b));
-  return [...modifiers, key].join('+');
-}
-
-function eventToShortcut(event) {
-  let key = event.key;
-  if (key === ' ') key = 'Space';
-  if (key.length === 1) key = key.toUpperCase();
-  const parts = [];
-  if (event.ctrlKey) parts.push('Ctrl');
-  if (event.altKey) parts.push('Alt');
-  if (event.shiftKey && key !== 'Shift') parts.push('Shift');
-  if (event.metaKey) parts.push('Meta');
-  if (!['Control', 'Alt', 'Shift', 'Meta'].includes(key)) parts.push(key);
-  return normalizeShortcut(parts.join('+'));
-}
-
-const reservedShortcuts = new Set([
-  'A', 'D', 'ArrowLeft', 'ArrowRight', 'Space', 'Tab', 'B', 'V', 'W', 'X', 'S', 'C', 'Q', 'E', 'F',
-  'Delete', 'Shift+Delete', 'U', 'Ctrl+Z', 'R', '0', '+', '=', '-', 'Enter', 'Escape', 'Backspace', 'Shift+E',
-].map(normalizeShortcut));
+const { normalizeShortcut, eventToShortcut, RESERVED_SHORTCUTS } = window.shortcutUtils;
+const reservedShortcuts = RESERVED_SHORTCUTS;
 
 function currentPair() {
   return state.pairs[state.index] || null;
@@ -135,6 +168,314 @@ function currentPair() {
 
 function currentLabel() {
   return state.labels[state.activeLabelId] || { name: `标签 ${state.activeLabelId}`, color: '#FFFFFF', shortcut: '' };
+}
+
+function reviewEntryFor(pair) {
+  return pair ? state.reviewEntries[pair.name] || null : null;
+}
+
+function reviewCounts() {
+  let annotated = 0;
+  let reviewed = 0;
+  for (const pair of state.pairs) {
+    if (pair.maskPath) annotated += 1;
+    if (state.reviewEntries[pair.name]) reviewed += 1;
+  }
+  return { annotated, reviewed };
+}
+
+async function loadReviewState() {
+  if (!state.settings.beforeDir || !state.settings.afterDir) {
+    state.reviewEntries = {};
+    state.reviewPath = '';
+    return;
+  }
+  try {
+    const result = await api.loadReview(state.settings);
+    state.reviewEntries = result.entries || {};
+    state.reviewPath = result.path || '';
+  } catch {
+    state.reviewEntries = {};
+    state.reviewPath = '';
+  }
+}
+
+async function toggleReviewed() {
+  if (state.busy || state.reviewSaving) return;
+  const pair = currentPair();
+  if (!pair) return;
+  const previous = state.reviewEntries;
+  const entries = { ...previous };
+  const existed = Boolean(entries[pair.name]);
+  if (existed) delete entries[pair.name];
+  else {
+    entries[pair.name] = {
+      status: pair.maskPath ? 'reviewed' : 'unchanged',
+      updatedAt: new Date().toISOString(),
+    };
+  }
+  state.reviewSaving = true;
+  try {
+    const saved = await api.saveReview({ ...state.settings, entries });
+    state.reviewEntries = saved.entries || {};
+    state.reviewPath = saved.path || '';
+    updateStatus();
+    updateButtons();
+    showToast(existed
+      ? '已取消检查标记'
+      : (pair.maskPath ? '已标记为已检查' : '已标记为已检查：无变化'));
+  } catch (error) {
+    state.reviewEntries = previous;
+    showToast(`检查状态保存失败：${error.message}`, 4800);
+  } finally {
+    state.reviewSaving = false;
+  }
+}
+
+function closeMaskStats() {
+  elements.statsPanel.hidden = true;
+}
+
+function csvCell(value) {
+  const text = String(value ?? '');
+  return /[",\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+}
+
+function renderMaskStats(rows, stats, pairName) {
+  elements.statsSubtitle.textContent = `· ${pairName} · ${stats.width}×${stats.height}`;
+  elements.statsList.replaceChildren();
+  if (!rows.length) {
+    const empty = document.createElement('div');
+    empty.className = 'stats-empty';
+    empty.textContent = '当前 Mask 没有非黑像素';
+    elements.statsList.appendChild(empty);
+  } else {
+    for (const row of rows) {
+      const line = document.createElement('div');
+      line.className = 'stats-row';
+      const swatch = document.createElement('span');
+      swatch.className = 'swatch';
+      swatch.style.background = row.color;
+      const name = document.createElement('span');
+      name.className = 'name';
+      name.textContent = `${row.labelId == null ? '—' : String(row.labelId).padStart(3, '0')} ${row.name}`;
+      name.title = `${row.name} ${row.color}`;
+      const pixels = document.createElement('span');
+      pixels.className = 'pixels';
+      pixels.textContent = row.pixels.toLocaleString();
+      const percent = document.createElement('span');
+      percent.className = 'percent';
+      percent.textContent = `${row.percent.toFixed(2)}%`;
+      line.append(swatch, name, pixels, percent);
+      elements.statsList.appendChild(line);
+    }
+  }
+  const total = stats.totalPixels ? (stats.nonBlackPixels / stats.totalPixels) * 100 : 0;
+  elements.statsTotal.textContent = `非黑 ${stats.nonBlackPixels.toLocaleString()} / ${stats.totalPixels.toLocaleString()}（${total.toFixed(2)}%）`;
+  state.statsRows = rows;
+  state.statsMeta = stats;
+}
+
+async function openMaskStats() {
+  const pair = currentPair();
+  if (!pair?.maskPath) {
+    showToast('当前图片没有 Mask，无法统计');
+    return;
+  }
+  if (state.busy) return;
+  setBusy(true, '正在统计 Mask…');
+  try {
+    const stats = await api.maskStats({ maskPath: pair.maskPath });
+    const labelByColor = new Map(Object.entries(state.labels).map(([id, label]) => [
+      label.color.toUpperCase(),
+      { labelId: Number(id), name: label.name, color: label.color },
+    ]));
+    const groups = new Map();
+    for (const item of stats.colors) {
+      const label = labelByColor.get(item.color.toUpperCase());
+      const key = label ? `label-${label.labelId}` : `color-${item.color}`;
+      const row = groups.get(key) || {
+        labelId: label?.labelId ?? null,
+        name: label?.name || '调色板外颜色',
+        color: item.color,
+        pixels: 0,
+      };
+      row.pixels += item.pixels;
+      groups.set(key, row);
+    }
+    const rows = [...groups.values()]
+      .map((row) => ({
+        ...row,
+        percent: stats.nonBlackPixels ? (row.pixels / stats.nonBlackPixels) * 100 : 0,
+      }))
+      .sort((left, right) => right.pixels - left.pixels);
+    renderMaskStats(rows, stats, pair.name);
+    elements.statsPanel.hidden = false;
+  } catch (error) {
+    showToast(`Mask 统计失败：${error.message}`, 4500);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function exportMaskStatsCsv() {
+  if (!state.statsRows.length) {
+    showToast('当前没有可导出的统计结果');
+    return;
+  }
+  const lines = ['label_id,name,color,pixels,percent_of_mask'];
+  for (const row of state.statsRows) {
+    lines.push([
+      row.labelId == null ? '' : row.labelId,
+      csvCell(row.name),
+      row.color,
+      row.pixels,
+      row.percent.toFixed(4),
+    ].join(','));
+  }
+  try {
+    const filePath = await api.exportMaskStats({
+      csv: `${lines.join('\n')}\n`,
+      defaultName: `${currentPair()?.name || 'mask'}_stats.csv`,
+    });
+    if (filePath) showToast(`统计已导出：${filePath}`, 4200);
+  } catch (error) {
+    showToast(`统计导出失败：${error.message}`, 4500);
+  }
+}
+
+function nextUnreviewed() {
+  if (!state.pairs.length || state.busy) return;
+  const total = state.pairs.length;
+  const find = (predicate) => {
+    for (let offset = 1; offset <= total; offset += 1) {
+      const index = (state.index + offset) % total;
+      if (predicate(state.pairs[index])) return index;
+    }
+    return -1;
+  };
+  let target = find((pair) => !state.reviewEntries[pair.name] && !pair.maskPath);
+  if (target < 0) target = find((pair) => !state.reviewEntries[pair.name]);
+  if (target < 0) target = find((pair) => !pair.maskPath);
+  if (target < 0) {
+    showToast('所有图片均已检查');
+    return;
+  }
+  state.index = target;
+  closeMaskStats();
+  resetAnnotation();
+  state.zoom = 1;
+  state.panX = 0;
+  state.panY = 0;
+  updateStatus();
+  updateButtons();
+  scheduleNavigationRender();
+}
+
+function pairSizeKey(pair) {
+  return `${pair.beforeUrl}|${pair.afterUrl}|${pair.maskUrl || ''}`;
+}
+
+function currentSizeInfo() {
+  const pair = currentPair();
+  return pair && state.sizeCheck?.key === pairSizeKey(pair) ? state.sizeCheck : null;
+}
+
+function editingAfterPhase() {
+  return state.viewMode === 'compare' ? state.annotationTransformIndex === 1 : state.mode === 'after';
+}
+
+function gridWriteBlocked(info) {
+  if (!info) return false;
+  return Boolean(info.maskMismatch || (info.mismatch && editingAfterPhase()));
+}
+
+async function ensurePairSizeInfo(pair = currentPair()) {
+  if (!pair) return null;
+  const key = pairSizeKey(pair);
+  if (state.sizeCheck?.key === key) return state.sizeCheck;
+  if (state.sizeCheckPromise?.key === key) return state.sizeCheckPromise.promise;
+  const promise = (async () => {
+    const [before, after, mask] = await Promise.all([
+      api.imageMetadata(pair.beforePath),
+      api.imageMetadata(pair.afterPath),
+      pair.maskPath ? api.imageMetadata(pair.maskPath).catch(() => null) : null,
+    ]);
+    const mismatch = Boolean(before && after
+      && (before.width !== after.width || before.height !== after.height));
+    const maskMismatch = Boolean(mask && before
+      && (mask.width !== before.width || mask.height !== before.height));
+    const info = { key, before, after, mask, mismatch, maskMismatch };
+    if (currentPair() === pair) {
+      state.sizeCheck = info;
+      if ((mismatch || maskMismatch) && state.sizeWarningKey !== key) {
+        state.sizeWarningKey = key;
+        const details = mismatch
+          ? `A ${before.width}×${before.height}，B ${after.width}×${after.height}`
+          : `Mask ${mask.width}×${mask.height}，A ${before.width}×${before.height}`;
+        showToast(`图像尺寸不一致：${details}。请统一网格后再标注。`, 5600);
+      }
+      if (!state.lastRenderError) updateStatus();
+    }
+    return info;
+  })();
+  state.sizeCheckPromise = { key, promise };
+  try {
+    return await promise;
+  } finally {
+    if (state.sizeCheckPromise?.key === key) state.sizeCheckPromise = null;
+  }
+}
+
+async function normalizeMaskGrid(pair, info) {
+  if (!info?.before) return false;
+  const confirmed = window.confirm(
+    `现有 Mask 尺寸为 ${info.mask.width}×${info.mask.height}，A 图像为 ${info.before.width}×${info.before.height}。\n\n`
+    + '是否按 A 尺寸最近邻缩放 Mask 并保存为无损 PNG？\n这会改变 Mask 的像素网格。',
+  );
+  if (!confirmed) return false;
+  setBusy(true, '正在统一 Mask 尺寸…');
+  try {
+    const result = await api.normalizeMask({
+      maskPath: pair.maskPath,
+      maskDir: state.settings.maskDir,
+      pairName: pair.name,
+      sourceSize: { width: info.before.width, height: info.before.height },
+    });
+    const previousUrl = pair.maskUrl;
+    pair.maskPath = result.maskPath;
+    pair.maskUrl = result.maskUrl;
+    removeCachedImage(previousUrl);
+    closeMaskStats();
+    state.sizeCheck = null;
+    state.showMask = true;
+    showToast('Mask 已按 A 图像尺寸转换');
+    scheduleRender();
+    return true;
+  } catch (error) {
+    showToast(`Mask 尺寸转换失败：${error.message}`, 4800);
+    return false;
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function ensureWritableMaskGrid(pair = currentPair()) {
+  if (!pair) return false;
+  let info;
+  try {
+    info = await ensurePairSizeInfo(pair);
+  } catch (error) {
+    showToast(`无法读取图像尺寸：${error.message}`, 4800);
+    return false;
+  }
+  if (!info) return false;
+  if (info.mismatch && editingAfterPhase()) {
+    showToast(`A/B 图像尺寸不一致（A ${info.before.width}×${info.before.height}，B ${info.after.width}×${info.after.height}），请在 A 时相上标注，避免 Mask 错位`, 5600);
+    return false;
+  }
+  if (info.maskMismatch) return normalizeMaskGrid(pair, info);
+  return true;
 }
 
 function setStatus(message) {
@@ -176,17 +517,22 @@ function updateButtons() {
   setButtonState(buttons['replace-color'], state.annotationMode && state.annotationAction === 'replace', 'teal');
   setButtonState(buttons.sam, state.annotationMode && state.annotationAction === 'sam', 'green');
   buttons.erase.textContent = state.annotationMode && state.annotationAction === 'erase'
-    ? (state.eraseStyle === 'polygon' ? '区域删标注 [E]' : '单删标注 [E]')
-    : '删标注 [E]';
+    ? (state.eraseStyle === 'polygon' ? '区域删标注' : '单删标注')
+    : '删标注';
   setButtonState(buttons.blink, state.blinking, 'amber');
   setButtonState(buttons.compare, state.viewMode === 'compare', 'purple');
   setButtonState(buttons.phase, true, state.mode === 'after' ? 'blue' : 'purple');
-  buttons.phase.textContent = `时相 ${state.mode === 'after' ? 'B' : 'A'} [空格]`;
+  buttons.phase.textContent = `时相 ${state.mode === 'after' ? 'B' : 'A'}`;
   const label = currentLabel();
-  buttons.labels.textContent = `标签 ${String(state.activeLabelId).padStart(3, '0')} [C]`;
+  buttons.labels.textContent = `标签 ${String(state.activeLabelId).padStart(3, '0')}`;
   buttons.labels.style.background = label.color;
   buttons.labels.style.color = contrastingColor(label.color);
   buttons.labels.style.boxShadow = labelPanel.hidden ? '' : 'inset 0 0 0 2px #ffffff';
+  const reviewEntry = reviewEntryFor(currentPair());
+  setButtonState(buttons['mark-reviewed'], Boolean(reviewEntry), reviewEntry?.status === 'unchanged' ? 'purple' : 'green');
+  if (buttons['mark-reviewed']) {
+    buttons['mark-reviewed'].textContent = reviewEntry ? '已检查' : '标记检查';
+  }
   canvas.classList.toggle('annotating', state.annotationMode);
   for (const button of Object.values(buttons)) button.disabled = state.busy && !['mask', 'phase', 'labels'].includes(button.dataset.action);
 }
@@ -225,34 +571,132 @@ function readPathInputs() {
     maskDir: elements.maskPath.value.trim(),
     maskOpacity: state.maskOpacity,
     blinkIntervalMs: state.blinkIntervalMs,
+    recentDatasets: state.settings.recentDatasets || [],
   };
   return state.settings;
 }
 
+function pathBase(value) {
+  const parts = String(value || '').split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || String(value || '');
+}
+
+function renderRecentDatasets() {
+  const select = elements.recentDatasets;
+  if (!select) return;
+  const recent = state.settings.recentDatasets || [];
+  select.replaceChildren(new Option('选择最近数据集…', ''));
+  recent.forEach((item, index) => {
+    const label = `${pathBase(item.beforeDir)} ↔ ${pathBase(item.afterDir)}`;
+    const option = new Option(label, String(index));
+    option.title = `${item.beforeDir}\n${item.afterDir}${item.maskDir ? `\n${item.maskDir}` : ''}`;
+    select.appendChild(option);
+  });
+  select.disabled = recent.length === 0;
+}
+
+function rememberRecentDataset() {
+  if (!state.settings.beforeDir || !state.settings.afterDir) return;
+  const entry = {
+    beforeDir: state.settings.beforeDir,
+    afterDir: state.settings.afterDir,
+    maskDir: state.settings.maskDir || '',
+  };
+  const key = `${entry.beforeDir}|${entry.afterDir}|${entry.maskDir}`.toLowerCase();
+  const recent = [
+    entry,
+    ...(state.settings.recentDatasets || []).filter((item) => (
+      `${item.beforeDir}|${item.afterDir}|${item.maskDir}`.toLowerCase() !== key
+    )),
+  ].slice(0, 10);
+  state.settings.recentDatasets = recent;
+  renderRecentDatasets();
+  api.saveSettings(state.settings).catch((error) => showToast(`最近数据集保存失败：${error.message}`, 4800));
+}
+
+function imageEntryBytes(image) {
+  return image.naturalWidth * image.naturalHeight * 4 + (image.__previewBytes || 0);
+}
+
+function trimImageCache() {
+  while (imageCache.size > 1
+    && (imageCacheBytes > IMAGE_CACHE_BUDGET_BYTES || imageCache.size > IMAGE_CACHE_MAX_ENTRIES)) {
+    const oldestUrl = imageCache.keys().next().value;
+    const entry = imageCache.get(oldestUrl);
+    imageCache.delete(oldestUrl);
+    imageCacheBytes -= entry?.bytes || 0;
+  }
+}
+
+function removeCachedImage(url) {
+  if (!url) return;
+  const entry = imageCache.get(url);
+  if (!entry) return;
+  imageCache.delete(url);
+  imageCacheBytes -= entry.bytes || 0;
+}
+
+function releaseCachedImage(url) {
+  if (!url) return;
+  const entry = imageCache.get(url);
+  if (entry?.image) {
+    entry.image.onload = null;
+    entry.image.onerror = null;
+    entry.image.src = '';
+  }
+  removeCachedImage(url);
+}
+
+function clearImageCache() {
+  imageCache.clear();
+  imageCacheBytes = 0;
+}
+
+function refreshImageEntryBytes(url, image) {
+  const entry = imageCache.get(url);
+  if (!entry) return;
+  const nextBytes = imageEntryBytes(image);
+  imageCacheBytes += nextBytes - (entry.bytes || 0);
+  entry.bytes = nextBytes;
+  trimImageCache();
+}
+
 function loadImage(url) {
   if (!url) return Promise.reject(new Error('图像路径为空'));
-  if (imageCache.has(url)) {
-    const cached = imageCache.get(url);
+  const cached = imageCache.get(url);
+  if (cached) {
+    imageCacheHits += 1;
     imageCache.delete(url);
     imageCache.set(url, cached);
-    return cached;
+    return cached.promise;
   }
-  imageCache.set(url, new Promise((resolve, reject) => {
-      const image = new Image();
-      image.crossOrigin = 'anonymous';
-      image.decoding = 'async';
-      image.onload = () => resolve(image);
-      image.onerror = () => {
+  imageCacheMisses += 1;
+  const entry = { promise: null, bytes: 0, image: null };
+  entry.promise = new Promise((resolve, reject) => {
+    const image = new Image();
+    entry.image = image;
+    image.crossOrigin = 'anonymous';
+    image.decoding = 'async';
+    image.onload = () => {
+      if (imageCache.get(url) === entry) {
+        entry.bytes = imageEntryBytes(image);
+        imageCacheBytes += entry.bytes;
+        trimImageCache();
+      }
+      resolve(image);
+    };
+    image.onerror = () => {
+      if (imageCache.get(url) === entry) {
         imageCache.delete(url);
-        reject(new Error(`无法载入图像: ${url}`));
-      };
-      image.src = url;
-  }));
-  while (imageCache.size > 9) {
-    const oldest = imageCache.keys().next().value;
-    imageCache.delete(oldest);
-  }
-  return imageCache.get(url);
+        imageCacheBytes -= entry.bytes;
+        entry.bytes = 0;
+      }
+      reject(new Error(`无法载入图像: ${url}`));
+    };
+    image.src = url;
+  });
+  imageCache.set(url, entry);
+  return entry.promise;
 }
 
 async function loadImagePreview(url) {
@@ -265,6 +709,10 @@ async function loadImagePreview(url) {
       resizeWidth,
       resizeHeight,
       resizeQuality: 'medium',
+    }).then((bitmap) => {
+      image.__previewBytes = resizeWidth * resizeHeight * 4;
+      refreshImageEntryBytes(url, image);
+      return bitmap;
     }).catch(() => image);
   }
   return image.previewBitmapPromise;
@@ -277,6 +725,12 @@ function scheduleNearbyPrefetch() {
   prefetchHandle = requestIdleCallback(() => {
     prefetchHandle = null;
     if (index !== state.index || state.busy) return;
+    const current = state.pairs[index];
+    if (current) {
+      const currentUrls = [current.beforeUrl, current.afterUrl];
+      if (state.showMask && current.maskUrl) currentUrls.push(current.maskUrl);
+      for (const url of currentUrls) loadImagePreview(url).catch(() => {});
+    }
     for (const delta of [-1, 1]) {
       const pair = state.pairs[(index + delta + state.pairs.length) % state.pairs.length];
       if (!pair) continue;
@@ -289,9 +743,14 @@ function scheduleNearbyPrefetch() {
   }, { timeout: 350 });
 }
 
+function pixelRatio() {
+  return window.devicePixelRatio || 1;
+}
+
 function resizeCanvas() {
-  const width = Math.max(1, Math.round(viewer.clientWidth));
-  const height = Math.max(1, Math.round(viewer.clientHeight));
+  const size = canvasBackingSize(viewer.clientWidth, viewer.clientHeight, pixelRatio());
+  const width = size.width;
+  const height = size.height;
   if (canvas.width !== width || canvas.height !== height) {
     canvas.width = width;
     canvas.height = height;
@@ -300,6 +759,18 @@ function resizeCanvas() {
     annotationCanvas.width = width;
     annotationCanvas.height = height;
   }
+}
+
+let pixelRatioMedia = null;
+function watchPixelRatio() {
+  if (pixelRatioMedia) pixelRatioMedia.removeEventListener?.('change', handlePixelRatioChange);
+  pixelRatioMedia = window.matchMedia(`(resolution: ${pixelRatio()}dppx)`);
+  pixelRatioMedia.addEventListener?.('change', handlePixelRatioChange, { once: true });
+}
+
+function handlePixelRatioChange() {
+  watchPixelRatio();
+  scheduleRender();
 }
 
 function createTransform(image, clip, commonFit = null) {
@@ -344,6 +815,141 @@ async function yieldMaskRender(renderId) {
   return renderId === state.renderSequence;
 }
 
+function clearMaskOverlayCache() {
+  maskOverlayCache.clear();
+}
+
+function maskOverlayKey(maskImage, transform, geometry) {
+  return [
+    maskImage.src,
+    maskImage.naturalWidth,
+    maskImage.naturalHeight,
+    transform.displayWidth,
+    transform.displayHeight,
+    geometry.left,
+    geometry.top,
+    geometry.width,
+    geometry.height,
+    pixelRatio(),
+  ].join('|');
+}
+
+function drawMaskOverlayEntry(entry, transform) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(transform.clip.x, transform.clip.y, transform.clip.width, transform.clip.height);
+  ctx.clip();
+  ctx.globalAlpha = Math.max(0, Math.min(1, state.maskOpacity / 100));
+  ctx.drawImage(entry.fill, entry.left, entry.top);
+  ctx.globalAlpha = 1;
+  ctx.drawImage(entry.edge, entry.left, entry.top);
+  ctx.restore();
+}
+
+async function buildMaskOverlay(maskImage, transform, geometry, renderId) {
+  const { left, top, width, height } = geometry;
+  const scale = pixelRatio();
+  const edgeRadius = Math.max(1, Math.round(scale));
+  maskScratch.width = width;
+  maskScratch.height = height;
+  maskScratchContext.clearRect(0, 0, width, height);
+  maskScratchContext.imageSmoothingEnabled = false;
+  const sourceX = (left - transform.left) * maskImage.naturalWidth / transform.displayWidth;
+  const sourceY = (top - transform.top) * maskImage.naturalHeight / transform.displayHeight;
+  const sourceWidth = width * maskImage.naturalWidth / transform.displayWidth;
+  const sourceHeight = height * maskImage.naturalHeight / transform.displayHeight;
+  maskScratchContext.drawImage(maskImage, sourceX, sourceY, sourceWidth, sourceHeight, 0, 0, width, height);
+  const imageData = maskScratchContext.getImageData(0, 0, width, height);
+  const foreground = new Uint8Array(width * height);
+  const edges = new Uint8Array(width * height);
+
+  for (let startY = 0; startY < height; startY += MASK_ROWS_PER_CHUNK) {
+    const endPixel = Math.min(height, startY + MASK_ROWS_PER_CHUNK) * width;
+    for (let pixel = startY * width; pixel < endPixel; pixel += 1) {
+      const offset = pixel * 4;
+      const visible = imageData.data[offset] !== 0
+        || imageData.data[offset + 1] !== 0
+        || imageData.data[offset + 2] !== 0;
+      foreground[pixel] = visible ? 1 : 0;
+      imageData.data[offset + 3] = visible ? 255 : 0;
+    }
+    if (endPixel < foreground.length && !await yieldMaskRender(renderId)) return null;
+  }
+
+  for (let startY = 0; startY < height; startY += MASK_ROWS_PER_CHUNK) {
+    const endY = Math.min(height, startY + MASK_ROWS_PER_CHUNK);
+    for (let y = startY; y < endY; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const pixel = y * width + x;
+        if (!foreground[pixel]) continue;
+        const offset = pixel * 4;
+        let boundary = false;
+        if (x > 0) {
+          const neighbor = pixel - 1;
+          boundary ||= !foreground[neighbor] || !sameColor(imageData.data, offset, neighbor * 4);
+        }
+        if (!boundary && x + 1 < width) {
+          const neighbor = pixel + 1;
+          boundary ||= !foreground[neighbor] || !sameColor(imageData.data, offset, neighbor * 4);
+        }
+        if (!boundary && y > 0) {
+          const neighbor = pixel - width;
+          boundary ||= !foreground[neighbor] || !sameColor(imageData.data, offset, neighbor * 4);
+        }
+        if (!boundary && y + 1 < height) {
+          const neighbor = pixel + width;
+          boundary ||= !foreground[neighbor] || !sameColor(imageData.data, offset, neighbor * 4);
+        }
+        if (boundary) edges[pixel] = 1;
+      }
+    }
+    if (endY < height && !await yieldMaskRender(renderId)) return null;
+  }
+
+  const edgeCanvas = document.createElement('canvas');
+  edgeCanvas.width = width;
+  edgeCanvas.height = height;
+  const edgeContext = edgeCanvas.getContext('2d');
+  const edgeImage = edgeContext.createImageData(width, height);
+  for (let startY = 0; startY < height; startY += MASK_ROWS_PER_CHUNK) {
+    const endY = Math.min(height, startY + MASK_ROWS_PER_CHUNK);
+    for (let y = startY; y < endY; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        if (!edges[y * width + x]) continue;
+        for (let dy = -edgeRadius; dy <= edgeRadius; dy += 1) {
+          const yy = y + dy;
+          if (yy < 0 || yy >= height) continue;
+          for (let dx = -edgeRadius; dx <= edgeRadius; dx += 1) {
+            const xx = x + dx;
+            if (xx < 0 || xx >= width) continue;
+            const offset = (yy * width + xx) * 4;
+            edgeImage.data[offset] = 255;
+            edgeImage.data[offset + 1] = 0;
+            edgeImage.data[offset + 2] = 0;
+            edgeImage.data[offset + 3] = 255;
+          }
+        }
+      }
+    }
+    if (endY < height && !await yieldMaskRender(renderId)) return null;
+  }
+  if (renderId !== state.renderSequence) return null;
+
+  const fillCanvas = document.createElement('canvas');
+  fillCanvas.width = width;
+  fillCanvas.height = height;
+  fillCanvas.getContext('2d').putImageData(imageData, 0, 0);
+  edgeContext.putImageData(edgeImage, 0, 0);
+  maskOverlayBuilds += 1;
+  return {
+    key: maskOverlayKey(maskImage, transform, geometry),
+    fill: fillCanvas,
+    edge: edgeCanvas,
+    left: Math.round(left),
+    top: Math.round(top),
+  };
+}
+
 async function drawMaskOverlay(maskImage, transform, renderId) {
   if (renderId !== state.renderSequence) return;
   if (state.fastRender) {
@@ -365,88 +971,22 @@ async function drawMaskOverlay(maskImage, transform, renderId) {
   const width = Math.max(0, Math.ceil(right - left));
   const height = Math.max(0, Math.ceil(bottom - top));
   if (!width || !height || renderId !== state.renderSequence) return;
-
-  maskScratch.width = width;
-  maskScratch.height = height;
-  maskScratchContext.clearRect(0, 0, width, height);
-  maskScratchContext.imageSmoothingEnabled = false;
-  const sourceX = (left - transform.left) * maskImage.naturalWidth / transform.displayWidth;
-  const sourceY = (top - transform.top) * maskImage.naturalHeight / transform.displayHeight;
-  const sourceWidth = width * maskImage.naturalWidth / transform.displayWidth;
-  const sourceHeight = height * maskImage.naturalHeight / transform.displayHeight;
-  maskScratchContext.drawImage(maskImage, sourceX, sourceY, sourceWidth, sourceHeight, 0, 0, width, height);
-  const imageData = maskScratchContext.getImageData(0, 0, width, height);
-  const original = new Uint8ClampedArray(imageData.data);
-  const foreground = new Uint8Array(width * height);
-  const edges = new Uint8Array(width * height);
-  const fillAlpha = Math.round(255 * state.maskOpacity / 100);
-
-  for (let startY = 0; startY < height; startY += MASK_ROWS_PER_CHUNK) {
-    const endPixel = Math.min(height, startY + MASK_ROWS_PER_CHUNK) * width;
-    for (let pixel = startY * width; pixel < endPixel; pixel += 1) {
-      const offset = pixel * 4;
-      const visible = original[offset] !== 0 || original[offset + 1] !== 0 || original[offset + 2] !== 0;
-      foreground[pixel] = visible ? 1 : 0;
-      imageData.data[offset + 3] = visible ? fillAlpha : 0;
-    }
-    if (endPixel < foreground.length && !await yieldMaskRender(renderId)) return;
+  const geometry = { left, top, width, height };
+  const key = maskOverlayKey(maskImage, transform, geometry);
+  const cached = maskOverlayCache.get(key);
+  if (cached) {
+    maskOverlayCache.delete(key);
+    maskOverlayCache.set(key, cached);
+    drawMaskOverlayEntry(cached, transform);
+    return;
   }
-
-  for (let startY = 0; startY < height; startY += MASK_ROWS_PER_CHUNK) {
-    const endY = Math.min(height, startY + MASK_ROWS_PER_CHUNK);
-    for (let y = startY; y < endY; y += 1) {
-      for (let x = 0; x < width; x += 1) {
-        const pixel = y * width + x;
-        if (!foreground[pixel]) continue;
-        const offset = pixel * 4;
-        let boundary = false;
-        if (x > 0) {
-          const neighbor = pixel - 1;
-          boundary ||= !foreground[neighbor] || !sameColor(original, offset, neighbor * 4);
-        }
-        if (!boundary && x + 1 < width) {
-          const neighbor = pixel + 1;
-          boundary ||= !foreground[neighbor] || !sameColor(original, offset, neighbor * 4);
-        }
-        if (!boundary && y > 0) {
-          const neighbor = pixel - width;
-          boundary ||= !foreground[neighbor] || !sameColor(original, offset, neighbor * 4);
-        }
-        if (!boundary && y + 1 < height) {
-          const neighbor = pixel + width;
-          boundary ||= !foreground[neighbor] || !sameColor(original, offset, neighbor * 4);
-        }
-        if (boundary) edges[pixel] = 1;
-      }
-    }
-    if (endY < height && !await yieldMaskRender(renderId)) return;
+  const entry = await buildMaskOverlay(maskImage, transform, geometry, renderId);
+  if (!entry || renderId !== state.renderSequence) return;
+  maskOverlayCache.set(entry.key, entry);
+  while (maskOverlayCache.size > MASK_OVERLAY_CACHE_MAX) {
+    maskOverlayCache.delete(maskOverlayCache.keys().next().value);
   }
-  for (let startY = 0; startY < height; startY += MASK_ROWS_PER_CHUNK) {
-    const endY = Math.min(height, startY + MASK_ROWS_PER_CHUNK);
-    for (let y = startY; y < endY; y += 1) {
-      for (let x = 0; x < width; x += 1) {
-        if (!edges[y * width + x]) continue;
-        for (let dy = -1; dy <= 1; dy += 1) {
-          const yy = y + dy;
-          if (yy < 0 || yy >= height) continue;
-          for (let dx = -1; dx <= 1; dx += 1) {
-            const xx = x + dx;
-            if (xx < 0 || xx >= width) continue;
-            const offset = (yy * width + xx) * 4;
-            imageData.data[offset] = 255;
-            imageData.data[offset + 1] = 0;
-            imageData.data[offset + 2] = 0;
-            imageData.data[offset + 3] = 255;
-          }
-        }
-      }
-    }
-    if (endY < height && !await yieldMaskRender(renderId)) return;
-  }
-
-  if (renderId !== state.renderSequence) return;
-  maskScratchContext.putImageData(imageData, 0, 0);
-  if (renderId === state.renderSequence) ctx.drawImage(maskScratch, Math.round(left), Math.round(top));
+  drawMaskOverlayEntry(entry, transform);
 }
 
 function drawAnnotationPreview() {
@@ -467,13 +1007,14 @@ function drawAnnotationPreview() {
     y: transform.top + state.annotationCursor.y * transform.displayHeight / transform.sourceHeight,
   } : null;
   const color = state.annotationAction === 'erase' ? '#ff5c35' : currentLabel().color;
+  const scale = pixelRatio();
   annotationCtx.save();
   annotationCtx.beginPath();
   annotationCtx.rect(transform.clip.x, transform.clip.y, transform.clip.width, transform.clip.height);
   annotationCtx.clip();
   annotationCtx.strokeStyle = color;
   annotationCtx.fillStyle = '#ffffff';
-  annotationCtx.lineWidth = 2;
+  annotationCtx.lineWidth = 2 * scale;
   if (points.length >= 2) {
     annotationCtx.beginPath();
     annotationCtx.moveTo(points[0].x, points[0].y);
@@ -486,47 +1027,60 @@ function drawAnnotationPreview() {
     annotationCtx.moveTo(lastPoint.x, lastPoint.y);
     annotationCtx.lineTo(cursor.x, cursor.y);
     annotationCtx.strokeStyle = 'rgba(0, 0, 0, 0.88)';
-    annotationCtx.lineWidth = 4;
-    annotationCtx.setLineDash([7, 5]);
+    annotationCtx.lineWidth = 4 * scale;
+    annotationCtx.setLineDash([7 * scale, 5 * scale]);
     annotationCtx.stroke();
     annotationCtx.beginPath();
     annotationCtx.moveTo(lastPoint.x, lastPoint.y);
     annotationCtx.lineTo(cursor.x, cursor.y);
     annotationCtx.strokeStyle = '#ffffff';
-    annotationCtx.lineWidth = 2;
-    annotationCtx.setLineDash([7, 5]);
+    annotationCtx.lineWidth = 2 * scale;
+    annotationCtx.setLineDash([7 * scale, 5 * scale]);
     annotationCtx.stroke();
     annotationCtx.setLineDash([]);
   }
   for (const point of points) {
     annotationCtx.beginPath();
-    annotationCtx.arc(point.x, point.y, 4, 0, Math.PI * 2);
+    annotationCtx.arc(point.x, point.y, 4 * scale, 0, Math.PI * 2);
     annotationCtx.fill();
     annotationCtx.strokeStyle = color;
-    annotationCtx.lineWidth = 2;
+    annotationCtx.lineWidth = 2 * scale;
     annotationCtx.stroke();
   }
   annotationCtx.restore();
 }
 
 function drawSamPreview(transform) {
+  const scale = pixelRatio();
   if (state.samMask) {
-    samScratch.width = transform.sourceWidth;
-    samScratch.height = transform.sourceHeight;
-    const pixels = samScratchContext.createImageData(transform.sourceWidth, transform.sourceHeight);
+    const maskSize = state.samMaskSize || {
+      width: transform.sourceWidth,
+      height: transform.sourceHeight,
+    };
     const label = currentLabel();
-    const red = parseInt(label.color.slice(1, 3), 16);
-    const green = parseInt(label.color.slice(3, 5), 16);
-    const blue = parseInt(label.color.slice(5, 7), 16);
-    for (let pixel = 0; pixel < state.samMask.length; pixel += 1) {
-      if (!state.samMask[pixel]) continue;
-      const offset = pixel * 4;
-      pixels.data[offset] = red;
-      pixels.data[offset + 1] = green;
-      pixels.data[offset + 2] = blue;
-      pixels.data[offset + 3] = 118;
+    const sizeKey = `${maskSize.width}x${maskSize.height}`;
+    if (state.samMask !== samPreviewMask || label.color !== samPreviewColor || sizeKey !== samPreviewSizeKey) {
+      samScratch.width = maskSize.width;
+      samScratch.height = maskSize.height;
+      const pixels = samScratchContext.createImageData(maskSize.width, maskSize.height);
+      const red = parseInt(label.color.slice(1, 3), 16);
+      const green = parseInt(label.color.slice(3, 5), 16);
+      const blue = parseInt(label.color.slice(5, 7), 16);
+      const pixelCount = Math.min(state.samMask.length, maskSize.width * maskSize.height);
+      for (let pixel = 0; pixel < pixelCount; pixel += 1) {
+        if (!state.samMask[pixel]) continue;
+        const offset = pixel * 4;
+        pixels.data[offset] = red;
+        pixels.data[offset + 1] = green;
+        pixels.data[offset + 2] = blue;
+        pixels.data[offset + 3] = 118;
+      }
+      samScratchContext.putImageData(pixels, 0, 0);
+      samPreviewMask = state.samMask;
+      samPreviewColor = label.color;
+      samPreviewSizeKey = sizeKey;
+      samPreviewBuilds += 1;
     }
-    samScratchContext.putImageData(pixels, 0, 0);
     annotationCtx.save();
     annotationCtx.beginPath();
     annotationCtx.rect(transform.clip.x, transform.clip.y, transform.clip.width, transform.clip.height);
@@ -543,14 +1097,14 @@ function drawSamPreview(transform) {
     const x = transform.left + point.x * transform.displayWidth / transform.sourceWidth;
     const y = transform.top + point.y * transform.displayHeight / transform.sourceHeight;
     annotationCtx.beginPath();
-    annotationCtx.arc(x, y, 6, 0, Math.PI * 2);
+    annotationCtx.arc(x, y, 6 * scale, 0, Math.PI * 2);
     annotationCtx.fillStyle = point.positive === false ? '#ff4f67' : '#39e58c';
     annotationCtx.fill();
     annotationCtx.strokeStyle = '#ffffff';
-    annotationCtx.lineWidth = 2;
+    annotationCtx.lineWidth = 2 * scale;
     annotationCtx.stroke();
     annotationCtx.fillStyle = '#07111f';
-    annotationCtx.font = 'bold 12px sans-serif';
+    annotationCtx.font = `bold ${12 * scale}px sans-serif`;
     annotationCtx.textAlign = 'center';
     annotationCtx.textBaseline = 'middle';
     annotationCtx.fillText(point.positive === false ? '−' : '+', x, y);
@@ -583,7 +1137,17 @@ function updateStatus() {
       ? '，按 W/Esc 取消'
       : `，Backspace撤回，Esc取消，点数 ${state.annotationPoints.length}`;
   }
-  setStatus(`${state.index + 1}/${state.pairs.length} | ${view} | ${pair.name} | ${mask} | 标签 ${String(state.activeLabelId).padStart(3, '0')}：${label.name} ${label.color}${annotation}`);
+  const sizeInfo = currentSizeInfo();
+  const sizeWarning = sizeInfo?.mismatch
+    ? ' | A/B 尺寸不一致'
+    : (sizeInfo?.maskMismatch ? ' | Mask 尺寸不一致' : '');
+  const { annotated, reviewed } = reviewCounts();
+  const progress = `标注 ${annotated}/${state.pairs.length} 检查 ${reviewed}/${state.pairs.length}`;
+  const unmatched = state.loadSummary
+    && (state.loadSummary.onlyBeforeCount || state.loadSummary.onlyAfterCount)
+    ? ` | 未配对 A ${state.loadSummary.onlyBeforeCount} B ${state.loadSummary.onlyAfterCount}`
+    : '';
+  setStatus(`${state.index + 1}/${state.pairs.length} [${progress}] | ${view} | ${pair.name} | ${mask} | 标签 ${String(state.activeLabelId).padStart(3, '0')}：${label.name} ${label.color}${annotation}${sizeWarning}${unmatched}`);
 }
 
 async function render() {
@@ -602,6 +1166,7 @@ async function render() {
     updateStatus();
     return;
   }
+  ensurePairSizeInfo(pair).catch(() => {});
   try {
     const maskPromise = state.showMask && pair.maskUrl
       ? (fastRender ? loadImagePreview(pair.maskUrl) : loadImage(pair.maskUrl))
@@ -629,11 +1194,12 @@ async function render() {
         await drawMaskOverlay(mask, state.transforms[0], renderId);
         await drawMaskOverlay(mask, state.transforms[1], renderId);
       }
+      const scale = pixelRatio();
       ctx.strokeStyle = '#3c4043';
-      ctx.lineWidth = 2;
+      ctx.lineWidth = 2 * scale;
       ctx.beginPath(); ctx.moveTo(half, 0); ctx.lineTo(half, canvas.height); ctx.stroke();
-      ctx.fillStyle = '#ffffff'; ctx.font = 'bold 16px "Microsoft YaHei UI"';
-      ctx.fillText('A', 14, 25); ctx.fillText('B', half + 14, 25);
+      ctx.fillStyle = '#ffffff'; ctx.font = `bold ${16 * scale}px "Microsoft YaHei UI"`;
+      ctx.fillText('A', 14 * scale, 25 * scale); ctx.fillText('B', half + 14 * scale, 25 * scale);
     } else {
       const imageUrl = state.mode === 'after' ? pair.afterUrl : pair.beforeUrl;
       const image = await loadImage(imageUrl);
@@ -696,6 +1262,20 @@ function clearAnnotationDraft() {
   drawAnnotationPreview();
 }
 
+async function removeLastAnnotationPoint() {
+  if (!state.annotationPoints.length) return false;
+  state.annotationPoints.pop();
+  if (state.annotationAction === 'sam') {
+    state.samMask = null;
+    state.samMaskSize = null;
+    if (state.annotationPoints.length) await updateSamPrediction();
+  }
+  if (!state.annotationPoints.length) state.annotationCursor = null;
+  drawAnnotationPreview();
+  updateStatus();
+  return true;
+}
+
 function resetAnnotation() {
   const cancelledSam = state.annotationMode && state.annotationAction === 'sam';
   state.samRequestId += 1;
@@ -704,6 +1284,7 @@ function resetAnnotation() {
   state.eraseStyle = 'single';
   clearAnnotationDraft();
   state.samMask = null;
+  state.samMaskSize = null;
   state.samScore = 0;
   if (cancelledSam && state.busy) setBusy(false);
 }
@@ -711,6 +1292,14 @@ function resetAnnotation() {
 async function loadWorkspace() {
   if (state.busy) return;
   readPathInputs();
+  if (!state.settings.maskDir && state.settings.beforeDir && state.settings.afterDir) {
+    const suggested = await api.suggestMaskDir(state.settings).catch(() => '');
+    if (suggested) {
+      elements.maskPath.value = suggested;
+      updatePathPresentation(elements.maskPath);
+      readPathInputs();
+    }
+  }
   await api.saveSettings(state.settings);
   if (!state.settings.beforeDir || !state.settings.afterDir) {
     showToast('请先选择 A 和 B 文件夹');
@@ -718,15 +1307,39 @@ async function loadWorkspace() {
   }
   setBusy(true, '正在读取配对图片…');
   try {
-    state.pairs = await api.loadPairs(state.settings);
+    const loaded = await api.loadPairs(state.settings);
+    state.pairs = Array.isArray(loaded) ? loaded : (loaded.pairs || []);
+    state.loadSummary = Array.isArray(loaded) ? null : (loaded.summary || null);
+    await loadReviewState();
     state.index = 0;
-    imageCache.clear();
+    state.lastDeletedIndex = null;
+    state.lastUndoType = null;
+    state.sizeCheck = null;
+    state.sizeWarningKey = '';
+    closeMaskStats();
+    state.statsRows = [];
+    state.statsMeta = null;
+    clearImageCache();
+    clearMaskOverlayCache();
     resetAnnotation();
     state.zoom = 1; state.panX = 0; state.panY = 0;
-    showToast(`已载入 ${state.pairs.length} 组同名图片`);
+    rememberRecentDataset();
+    const summary = state.loadSummary;
+    if (summary) {
+      const unmatched = summary.onlyBeforeCount + summary.onlyAfterCount;
+      const detail = unmatched
+        ? `，未配对 A ${summary.onlyBeforeCount} / B ${summary.onlyAfterCount}`
+        : '';
+      showToast(`已载入 ${state.pairs.length} 组（A ${summary.beforeCount}，B ${summary.afterCount}，Mask ${summary.maskCount}${detail}）`, unmatched ? 5600 : 2800);
+    } else {
+      showToast(`已载入 ${state.pairs.length} 组同名图片`);
+    }
     if (state.pairs.length) setPathPanelExpanded(false);
   } catch (error) {
     state.pairs = [];
+    state.loadSummary = null;
+    state.reviewEntries = {};
+    state.reviewPath = '';
     showToast(`载入失败：${error.message}`, 4200);
   } finally {
     setBusy(false);
@@ -741,12 +1354,23 @@ async function chooseDirectory(kind) {
   if (selected) {
     input.value = selected;
     updatePathPresentation(input);
+    if (kind !== 'mask' && !elements.maskPath.value.trim()) {
+      const suggested = await api.suggestMaskDir({
+        beforeDir: elements.beforePath.value.trim(),
+        afterDir: elements.afterPath.value.trim(),
+      }).catch(() => '');
+      if (suggested) {
+        elements.maskPath.value = suggested;
+        updatePathPresentation(elements.maskPath);
+      }
+    }
   }
 }
 
 function navigate(delta) {
   if (!state.pairs.length || state.busy) return;
   state.index = (state.index + delta + state.pairs.length) % state.pairs.length;
+  closeMaskStats();
   resetAnnotation();
   state.zoom = 1; state.panX = 0; state.panY = 0;
   updateStatus();
@@ -759,6 +1383,7 @@ function togglePhase() {
   scheduleRender();
   if (state.annotationMode && state.annotationAction === 'sam' && state.annotationPoints.length) {
     state.samMask = null;
+    state.samMaskSize = null;
     updateSamPrediction();
   }
 }
@@ -843,6 +1468,8 @@ async function updateSamPrediction() {
   if (!state.annotationMode || state.annotationAction !== 'sam' || !state.annotationPoints.length) return;
   const imagePath = samImagePath();
   if (!imagePath) return;
+  const sizeInfo = await ensurePairSizeInfo(currentPair()).catch(() => null);
+  if (gridWriteBlocked(sizeInfo)) return;
   const requestId = ++state.samRequestId;
   setBusy(true, 'SAM 正在识别点击区域…');
   try {
@@ -850,12 +1477,14 @@ async function updateSamPrediction() {
     const result = await api.predictSamMask({ imagePath, points: state.annotationPoints });
     if (requestId !== state.samRequestId) return;
     state.samMask = result.mask;
+    state.samMaskSize = result.maskSize || null;
     state.samScore = result.score;
     drawAnnotationPreview();
     updateStatus();
   } catch (error) {
     if (requestId === state.samRequestId) {
       state.samMask = null;
+      state.samMaskSize = null;
       showToast(`SAM 圈选失败：${error.message}；仍可使用 Q 多边形标注`, 5200);
     }
   } finally {
@@ -875,6 +1504,7 @@ async function confirmSamMask() {
     showToast('请先选择 Mask 保存目录');
     return;
   }
+  if (!(await ensureWritableMaskGrid(pair))) return;
   setBusy(true, '正在写入 SAM 圈选区域…');
   try {
     const result = await api.mergeBinaryMask({
@@ -883,14 +1513,16 @@ async function confirmSamMask() {
       maskDir: state.settings.maskDir,
       sourceSize: { width: transform.sourceWidth, height: transform.sourceHeight },
       mask: state.samMask,
-      maskSize: { width: transform.sourceWidth, height: transform.sourceHeight },
+      maskSize: state.samMaskSize || { width: transform.sourceWidth, height: transform.sourceHeight },
       color: currentLabel().color,
     });
     const previousMaskUrl = pair.maskUrl;
     pair.maskPath = result.maskPath;
     pair.maskUrl = result.maskUrl;
-    imageCache.delete(previousMaskUrl);
+    removeCachedImage(previousMaskUrl);
+    closeMaskStats();
     state.showMask = true;
+    state.lastUndoType = 'mask';
     resetAnnotation();
     showToast(`SAM 已写入 ${result.changedPixels.toLocaleString()} 个 ${currentLabel().name} 像素`);
   } catch (error) {
@@ -932,6 +1564,7 @@ async function eraseConnectedAt(point) {
   const pair = currentPair();
   const transform = state.transforms[state.annotationTransformIndex ?? 0];
   if (!pair?.maskPath || !transform) return;
+  if (!(await ensureWritableMaskGrid(pair))) return;
   setBusy(true, '正在删除同色连通区域…');
   try {
     const result = await api.eraseConnected({
@@ -941,9 +1574,12 @@ async function eraseConnectedAt(point) {
     });
     if (result.deletedPixels) {
       const previousMaskUrl = pair.maskUrl;
+      pair.maskPath = result.maskPath || pair.maskPath;
       pair.maskUrl = result.maskUrl;
-      imageCache.delete(previousMaskUrl);
+      removeCachedImage(previousMaskUrl);
+      closeMaskStats();
       state.showMask = true;
+      state.lastUndoType = 'mask';
       resetAnnotation();
       showToast(`已删除 ${result.deletedPixels.toLocaleString()} 个 Mask 像素`);
     } else {
@@ -962,6 +1598,7 @@ async function replaceConnectedColorAt(point) {
   const pair = currentPair();
   const transform = state.transforms[state.annotationTransformIndex ?? 0];
   if (!pair?.maskPath || !transform) return;
+  if (!(await ensureWritableMaskGrid(pair))) return;
   const label = currentLabel();
   setBusy(true, `正在替换为 ${label.name}…`);
   try {
@@ -973,9 +1610,12 @@ async function replaceConnectedColorAt(point) {
     });
     if (result.replacedPixels || result.alreadySelected) {
       const previousMaskUrl = pair.maskUrl;
+      pair.maskPath = result.maskPath || pair.maskPath;
       pair.maskUrl = result.maskUrl;
-      imageCache.delete(previousMaskUrl);
+      removeCachedImage(previousMaskUrl);
+      closeMaskStats();
       state.showMask = true;
+      if (result.replacedPixels) state.lastUndoType = 'mask';
       resetAnnotation();
       showToast(result.alreadySelected
         ? `该区域已经是 ${label.name} ${label.color}`
@@ -1008,6 +1648,7 @@ async function finishPolygon() {
     showToast('请先选择 Mask 保存目录');
     return;
   }
+  if (!(await ensureWritableMaskGrid(pair))) return;
   const points = [...state.annotationPoints];
   const erase = state.annotationAction === 'erase';
   setBusy(true, erase ? '正在删除多边形标注…' : '正在保存彩色标注…');
@@ -1024,8 +1665,10 @@ async function finishPolygon() {
     const previousMaskUrl = pair.maskUrl;
     pair.maskPath = result.maskPath;
     pair.maskUrl = result.maskUrl;
-    imageCache.delete(previousMaskUrl);
+    removeCachedImage(previousMaskUrl);
+    closeMaskStats();
     state.showMask = true;
+    state.lastUndoType = 'mask';
     if (erase) resetAnnotation();
     else clearAnnotationDraft();
     showToast(erase ? '多边形标注已删除' : `已写入 ${currentLabel().name} ${currentLabel().color}`);
@@ -1042,13 +1685,15 @@ async function deleteCurrentPair() {
   if (!pair || state.busy) return;
   setBusy(true, '正在移动当前图片组…');
   try {
-    await api.deletePair({ pair, ...state.settings });
+    const result = await api.deletePair({ pair, ...state.settings });
     state.lastDeletedIndex = state.index;
+    state.lastUndoType = 'delete';
     state.pairs.splice(state.index, 1);
     state.index = Math.min(state.index, Math.max(0, state.pairs.length - 1));
-    imageCache.clear();
+    clearImageCache();
+    closeMaskStats();
     resetAnnotation();
-    showToast(`已移动到 deleted_pairs：${pair.name}`);
+    showToast(`已移动到 ${result.deletedRoot || 'deleted_pairs'}：${pair.name}`);
   } catch (error) {
     showToast(`删除移动失败：${error.message}`, 4500);
   } finally {
@@ -1058,24 +1703,77 @@ async function deleteCurrentPair() {
 }
 
 async function undoDelete() {
-  if (state.busy) return;
+  if (state.busy) return false;
   setBusy(true, '正在撤销删除…');
   try {
-    const pair = await api.undoDelete();
-    if (!pair) showToast('没有可撤销的删除');
-    else {
-      const insertAt = Math.min(state.lastDeletedIndex ?? state.pairs.length, state.pairs.length);
-      state.pairs.splice(insertAt, 0, pair);
-      state.index = insertAt;
-      state.lastDeletedIndex = null;
-      showToast(`已恢复：${pair.name}`);
+    const pair = await api.undoDelete(state.settings);
+    if (!pair) {
+      showToast('没有可撤销的删除');
+      return false;
     }
+    const insertAt = Math.min(state.lastDeletedIndex ?? state.pairs.length, state.pairs.length);
+    state.pairs.splice(insertAt, 0, pair);
+    state.index = insertAt;
+    state.lastDeletedIndex = null;
+    state.lastUndoType = null;
+    state.sizeCheck = null;
+    clearImageCache();
+    resetAnnotation();
+    showToast(`已恢复：${pair.name}`);
+    return true;
   } catch (error) {
     showToast(`撤销删除失败：${error.message}`, 4500);
+    return false;
   } finally {
     setBusy(false);
     resetView();
   }
+}
+
+async function undoMaskEdit() {
+  if (state.busy) return false;
+  const pair = currentPair();
+  if (!pair || (!pair.maskPath && !state.settings.maskDir)) return false;
+  setBusy(true, '正在撤销 Mask 修改…');
+  try {
+    state.renderSequence += 1;
+    releaseCachedImage(pair.maskUrl);
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    const result = await api.undoMaskEdit({
+      maskPath: pair.maskPath,
+      maskDir: state.settings.maskDir,
+      pairName: pair.name,
+    });
+    if (!result) return false;
+    const previousUrl = pair.maskUrl;
+    pair.maskPath = result.maskPath || null;
+    pair.maskUrl = result.maskUrl || null;
+    removeCachedImage(previousUrl);
+    removeCachedImage(pair.maskUrl);
+    closeMaskStats();
+    state.showMask = true;
+    state.sizeCheck = null;
+    state.lastUndoType = 'mask';
+    resetAnnotation();
+    showToast(result.maskPath ? '已撤销一次 Mask 修改' : '已撤销新建 Mask');
+    scheduleRender();
+    return true;
+  } catch (error) {
+    showToast(`撤销 Mask 失败：${error.message}`, 4800);
+    return false;
+  } finally {
+    setBusy(false);
+    scheduleRender();
+  }
+}
+
+async function undoLastAction() {
+  if (state.busy) return;
+  if (state.lastUndoType === 'delete') {
+    if (await undoDelete()) return;
+  }
+  if (await undoMaskEdit()) return;
+  if (state.lastUndoType !== 'delete') await undoDelete();
 }
 
 async function permanentDeleteCurrent() {
@@ -1088,7 +1786,8 @@ async function permanentDeleteCurrent() {
     await api.permanentDelete(pair);
     state.pairs.splice(state.index, 1);
     state.index = Math.min(state.index, Math.max(0, state.pairs.length - 1));
-    imageCache.clear();
+    clearImageCache();
+    closeMaskStats();
     resetAnnotation();
     showToast(`已彻底删除：${pair.name}`);
   } catch (error) {
@@ -1109,7 +1808,7 @@ async function swapCurrentPairFiles() {
   setBusy(true, '正在互换 A、B 原始文件…');
   try {
     const updated = await api.swapPairFiles(pair);
-    imageCache.clear();
+    clearImageCache();
     Object.assign(pair, updated);
     resetAnnotation();
     showToast(`A、B 原始文件已互换：${pair.name}`);
@@ -1200,6 +1899,7 @@ async function saveLabel(useLabel) {
   const name = elements.labelName.value.trim().slice(0, 64) || `标签 ${id}`;
   const color = elements.labelColor.value.toUpperCase();
   const shortcut = normalizeShortcut(state.capturedShortcut);
+  const colorChanged = Boolean(state.labels[id] && state.labels[id].color.toUpperCase() !== color);
   if (color === '#000000') {
     showToast('黑色用于未标注背景，请选择其他颜色');
     return;
@@ -1224,7 +1924,36 @@ async function saveLabel(useLabel) {
   renderLabelList();
   updateButtons();
   scheduleRender();
-  showToast(`已保存标签 ${String(id).padStart(3, '0')}${useLabel ? ' 并设为当前' : ''}`);
+  showToast(`已保存标签 ${String(id).padStart(3, '0')}${useLabel ? ' 并设为当前' : ''}${colorChanged ? '；已有 Mask 不会自动改色' : ''}`, colorChanged ? 4200 : 2600);
+}
+
+async function importLabelsFromFile() {
+  if (state.busy) return;
+  if (!window.confirm('导入标签配置会覆盖当前 256 个标签，确定继续吗？')) return;
+  try {
+    const imported = await api.importLabels();
+    if (!imported) return;
+    state.labels = imported.labels;
+    state.activeLabelId = imported.activeLabelId;
+    state.selectedLabelId = imported.activeLabelId;
+    closeMaskStats();
+    if (!labelPanel.hidden) renderLabelList();
+    updateButtons();
+    updateStatus();
+    scheduleRender();
+    showToast(`已导入标签：${imported.importedPath || ''}`, 4200);
+  } catch (error) {
+    showToast(`标签导入失败：${error.message}`, 4800);
+  }
+}
+
+async function exportLabelsToFile() {
+  try {
+    const filePath = await api.exportLabels();
+    if (filePath) showToast(`标签已导出：${filePath}`, 4200);
+  } catch (error) {
+    showToast(`标签导出失败：${error.message}`, 4800);
+  }
 }
 
 async function togglePin() {
@@ -1247,18 +1976,21 @@ async function handleAction(action) {
   const handlers = {
     mask: () => { state.showMask = !state.showMask; scheduleRender(); },
     labels: () => toggleLabelPanel(),
+    stats: openMaskStats,
     annotate: () => toggleAnnotation('add'),
     erase: () => toggleAnnotation('erase'),
     'replace-color': () => toggleAnnotation('replace'),
     'sam': () => toggleSamAnnotation(),
     prev: () => navigate(-1),
     next: () => navigate(1),
+    'next-unreviewed': nextUnreviewed,
+    'mark-reviewed': toggleReviewed,
     phase: togglePhase,
     blink: toggleBlink,
     compare: toggleCompare,
     delete: deleteCurrentPair,
     'permanent-delete': permanentDeleteCurrent,
-    undo: undoDelete,
+    undo: undoLastAction,
     reset: resetView,
     swap: swapCurrentPairFiles,
   };
@@ -1280,8 +2012,13 @@ canvas.addEventListener('pointerdown', async (event) => {
   if (state.annotationAction === 'sam') {
     const imagePoint = toImagePoint(point, false);
     if (!imagePoint) { showToast('点击位置在图像外'); return; }
+    if (!(await ensureWritableMaskGrid(currentPair()))) {
+      state.annotationTransformIndex = null;
+      return;
+    }
     state.annotationPoints.push({ ...imagePoint, positive: !event.shiftKey });
     state.samMask = null;
+    state.samMaskSize = null;
     drawAnnotationPreview();
     updateStatus();
     await updateSamPrediction();
@@ -1306,6 +2043,10 @@ canvas.addEventListener('pointerdown', async (event) => {
     await replaceConnectedColorAt(imagePoint);
     return;
   }
+  if (!state.annotationPoints.length && !(await ensureWritableMaskGrid(currentPair()))) {
+    state.annotationTransformIndex = null;
+    return;
+  }
   state.annotationPoints.push(imagePoint);
   state.annotationCursor = imagePoint;
   drawAnnotationPreview();
@@ -1324,7 +2065,8 @@ canvas.addEventListener('pointermove', (event) => {
   if (state.annotationMode) {
     const polygonMode = state.annotationAction === 'add'
       || (state.annotationAction === 'erase' && state.eraseStyle === 'polygon');
-    const nextCursor = state.annotationPoints.length && polygonMode
+    if (!polygonMode) return;
+    const nextCursor = state.annotationPoints.length
       ? toLockedImagePoint(canvasPoint(event), true)
       : null;
     state.annotationCursor = nextCursor;
@@ -1364,6 +2106,7 @@ canvas.addEventListener('contextmenu', (event) => {
     if (!imagePoint) { showToast('点击位置在图像外'); return; }
     state.annotationPoints.push({ ...imagePoint, positive: false });
     state.samMask = null;
+    state.samMaskSize = null;
     drawAnnotationPreview();
     updateStatus();
     updateSamPrediction();
@@ -1386,6 +2129,7 @@ canvas.addEventListener('wheel', (event) => {
 }, { passive: false });
 
 window.addEventListener('keydown', async (event) => {
+  if (event.isComposing) return;
   if (state.capturingShortcut) {
     event.preventDefault();
     event.stopPropagation();
@@ -1412,16 +2156,17 @@ window.addEventListener('keydown', async (event) => {
     return;
   }
 
+  const editable = event.target instanceof HTMLInputElement
+    || event.target instanceof HTMLTextAreaElement
+    || event.target instanceof HTMLSelectElement;
+  if (editable) return;
+
   const shortcut = eventToShortcut(event);
   if (!labelPanel.hidden && shortcut === 'C') {
     event.preventDefault();
     toggleLabelPanel(false);
     return;
   }
-  const editable = event.target instanceof HTMLInputElement
-    || event.target instanceof HTMLTextAreaElement
-    || event.target instanceof HTMLSelectElement;
-  if (editable) return;
 
   const matchedLabel = Object.entries(state.labels).find(([, label]) => label.shortcut && normalizeShortcut(label.shortcut) === shortcut);
   if (matchedLabel) {
@@ -1440,14 +2185,13 @@ window.addEventListener('keydown', async (event) => {
     if (key === 'Enter' && state.annotationAction !== 'replace') { event.preventDefault(); await finishPolygon(); return; }
     if (key === 'Backspace') {
       event.preventDefault();
-      state.annotationPoints.pop();
-      if (state.annotationAction === 'sam') {
-        state.samMask = null;
-        if (state.annotationPoints.length) await updateSamPrediction();
-      }
-      if (!state.annotationPoints.length) state.annotationCursor = null;
-      drawAnnotationPreview();
-      updateStatus();
+      await removeLastAnnotationPoint();
+      return;
+    }
+    if (shortcut === 'Ctrl+Z') {
+      event.preventDefault();
+      if (state.annotationPoints.length) await removeLastAnnotationPoint();
+      else await undoLastAction();
       return;
     }
     if (key === 'Escape') { event.preventDefault(); resetAnnotation(); scheduleRender(); return; }
@@ -1473,18 +2217,38 @@ window.addEventListener('keydown', async (event) => {
   else if (shortcut === 'E') toggleAnnotation('erase');
   else if (shortcut === 'W') toggleAnnotation('replace');
   else if (shortcut === 'F') toggleSamAnnotation();
+  else if (shortcut === 'N') nextUnreviewed();
+  else if (shortcut === 'M') await toggleReviewed();
   else if (key === 'Delete' && event.shiftKey) await permanentDeleteCurrent();
   else if (key === 'Delete') await deleteCurrentPair();
-  else if (shortcut === 'U' || (event.ctrlKey && key.toLowerCase() === 'z')) await undoDelete();
+  else if (shortcut === 'U') await undoDelete();
+  else if (shortcut === 'Ctrl+Z') await undoLastAction();
   else if (key === '+' || key === '=') { state.zoom = Math.min(20, state.zoom * 1.2); scheduleRender(true); }
   else if (key === '-') { state.zoom = Math.max(0.05, state.zoom / 1.2); scheduleRender(true); }
   else if (shortcut === 'R' || shortcut === '0') resetView();
 });
 
 for (const button of Object.values(buttons)) button.addEventListener('click', () => handleAction(button.dataset.action));
+for (const item of toolPopovers) {
+  item.button?.addEventListener('click', (event) => {
+    event.stopPropagation();
+    toggleToolPopover(item);
+  });
+  item.panel?.addEventListener('click', (event) => event.stopPropagation());
+}
+elements.morePopover?.addEventListener('click', (event) => {
+  if (event.target.closest('[data-action]')) closeToolPopovers();
+});
+document.addEventListener('click', () => closeToolPopovers());
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape' || toolPopovers.every((item) => item.panel.hidden)) return;
+  event.stopPropagation();
+  closeToolPopovers();
+}, true);
 elements.maskOpacity.addEventListener('input', () => {
   state.maskOpacity = Number(elements.maskOpacity.value);
   elements.maskOpacityValue.value = `${state.maskOpacity}%`;
+  elements.fillSummary.textContent = `${state.maskOpacity}%`;
   scheduleRender();
 });
 elements.maskOpacity.addEventListener('change', () => {
@@ -1494,6 +2258,7 @@ elements.maskOpacity.addEventListener('change', () => {
 elements.blinkSpeed.addEventListener('change', () => {
   state.blinkIntervalMs = Number(elements.blinkSpeed.value);
   state.settings.blinkIntervalMs = state.blinkIntervalMs;
+  elements.blinkSpeedSummary.textContent = `${state.blinkIntervalMs}ms`;
   restartBlinkTimer();
   const speedName = elements.blinkSpeed.selectedOptions[0]?.textContent || `${state.blinkIntervalMs}ms`;
   showToast(`闪烁速度：${speedName}`);
@@ -1506,6 +2271,44 @@ for (const input of [elements.beforePath, elements.afterPath, elements.maskPath]
   input.addEventListener('input', () => updatePathPresentation(input));
   input.addEventListener('blur', () => updatePathPresentation(input));
 }
+elements.recentDatasets.addEventListener('change', async () => {
+  const index = Number(elements.recentDatasets.value);
+  const item = (state.settings.recentDatasets || [])[index];
+  if (!item) return;
+  elements.beforePath.value = item.beforeDir;
+  elements.afterPath.value = item.afterDir;
+  elements.maskPath.value = item.maskDir || '';
+  elements.recentDatasets.value = '';
+  updatePathPresentations();
+  await loadWorkspace();
+});
+
+document.addEventListener('dragover', (event) => { event.preventDefault(); });
+document.addEventListener('drop', async (event) => {
+  event.preventDefault();
+  const file = event.dataTransfer?.files?.[0];
+  if (!file) return;
+  let droppedPath = '';
+  try {
+    droppedPath = api.getPathForFile(file);
+  } catch {
+    droppedPath = '';
+  }
+  if (!droppedPath) {
+    showToast('无法读取拖入的文件夹路径');
+    return;
+  }
+  const dirs = await api.detectDataset(droppedPath).catch(() => null);
+  if (!dirs) {
+    showToast('请拖入包含 A、B（可选 Mask）的数据集根目录', 5200);
+    return;
+  }
+  elements.beforePath.value = dirs.beforeDir;
+  elements.afterPath.value = dirs.afterDir;
+  elements.maskPath.value = dirs.maskDir || '';
+  updatePathPresentations();
+  await loadWorkspace();
+});
 document.getElementById('label-panel-close').addEventListener('click', () => toggleLabelPanel(false));
 document.getElementById('close-label').addEventListener('click', () => toggleLabelPanel(false));
 document.getElementById('label-jump').addEventListener('click', () => selectLabelEditor(elements.labelId.value, true));
@@ -1514,12 +2317,18 @@ document.getElementById('save-label').addEventListener('click', () => saveLabel(
 document.getElementById('save-use-label').addEventListener('click', () => saveLabel(true));
 elements.pinLabel.addEventListener('click', togglePin);
 elements.captureShortcut.addEventListener('click', beginShortcutCapture);
+document.getElementById('import-labels').addEventListener('click', importLabelsFromFile);
+document.getElementById('export-labels').addEventListener('click', exportLabelsToFile);
+document.getElementById('mask-stats').addEventListener('click', openMaskStats);
+document.getElementById('stats-close').addEventListener('click', closeMaskStats);
+document.getElementById('stats-export').addEventListener('click', exportMaskStatsCsv);
 document.getElementById('clear-shortcut').addEventListener('click', () => {
   state.capturedShortcut = '';
   elements.labelShortcut.value = '';
 });
 
 new ResizeObserver(() => scheduleRender()).observe(viewer);
+watchPixelRatio();
 
 async function initialize() {
   try {
@@ -1531,11 +2340,14 @@ async function initialize() {
     state.blinkIntervalMs = settings.blinkIntervalMs;
     elements.maskOpacity.value = String(state.maskOpacity);
     elements.maskOpacityValue.value = `${state.maskOpacity}%`;
+    elements.fillSummary.textContent = `${state.maskOpacity}%`;
     elements.blinkSpeed.value = String(state.blinkIntervalMs);
+    elements.blinkSpeedSummary.textContent = `${state.blinkIntervalMs}ms`;
     state.labels = labelData.labels;
     state.activeLabelId = labelData.activeLabelId;
     state.selectedLabelId = state.activeLabelId;
     syncPathInputs();
+    renderRecentDatasets();
     updateButtons();
     setStatus(`Electron ${version} 已就绪 | 请选择目录或点击载入`);
     if (settings.beforeDir && settings.afterDir) await loadWorkspace();
@@ -1546,7 +2358,7 @@ async function initialize() {
 }
 
 window.__APP_SELF_TEST__ = async () => {
-  const required = ['image-canvas', 'annotation-canvas', 'label-panel', 'label-shortcut', 'mask-button', 'mask-opacity', 'blink-speed', 'replace-color-button', 'swap-button', 'status-bar', 'path-panel-toggle'];
+  const required = ['image-canvas', 'annotation-canvas', 'label-panel', 'label-shortcut', 'mask-button', 'mask-opacity', 'fill-popover', 'blink-speed', 'blink-speed-popover', 'replace-color-button', 'swap-button', 'more-popover', 'next-unreviewed-button', 'mark-reviewed-button', 'recent-datasets', 'stats-panel', 'mask-stats', 'import-labels', 'export-labels', 'status-bar', 'path-panel-toggle'];
   const domReady = required.every((id) => document.getElementById(id));
   const labelsReady = Object.keys(state.labels).length === 256;
   const wasExpanded = pathPanel.classList.contains('expanded');
@@ -1556,13 +2368,101 @@ window.__APP_SELF_TEST__ = async () => {
   const swapButtonReady = buttons.swap?.dataset.action === 'swap';
   const blinkSpeedReady = [...elements.blinkSpeed.options].map((option) => Number(option.value)).join(',')
     === '150,250,350,600,1000' && Number(elements.blinkSpeed.value) === state.blinkIntervalMs;
+  const ratio = pixelRatio();
+  const hiDpiReady = canvas.width === Math.max(1, Math.round(viewer.clientWidth * ratio))
+    && canvas.height === Math.max(1, Math.round(viewer.clientHeight * ratio))
+    && annotationCanvas.width === canvas.width
+    && annotationCanvas.height === canvas.height;
+  const shortcutModuleReady = typeof window.shortcutUtils?.normalizeShortcut === 'function'
+    && window.shortcutUtils.RESERVED_SHORTCUTS.has('F')
+    && window.shortcutUtils.RESERVED_SHORTCUTS.has('Shift+E')
+    && window.shortcutUtils.RESERVED_SHORTCUTS.has('N')
+    && window.shortcutUtils.RESERVED_SHORTCUTS.has('M');
+  const bridgeReady = typeof api.getPathForFile === 'function'
+    && api.webUtilsAvailable?.() === true
+    && typeof api.maskStats === 'function'
+    && typeof api.loadReview === 'function'
+    && typeof api.exportLabels === 'function';
+  const toolbar = document.querySelector('.toolbar');
+  const toolbarPopoverReady = (() => {
+    const moreButton = document.getElementById('more-button');
+    const morePopover = document.getElementById('more-popover');
+    const fillButton = document.getElementById('fill-button');
+    const fillPopover = document.getElementById('fill-popover');
+    moreButton.click();
+    const moreOpened = !morePopover.hidden;
+    moreButton.click();
+    fillButton.click();
+    const fillOpened = !fillPopover.hidden;
+    fillButton.click();
+    return moreOpened && morePopover.hidden && fillOpened && fillPopover.hidden;
+  })();
+  const toolbarNoScroll = toolbar.scrollWidth <= toolbar.clientWidth + 1;
+
+  let shortcutInputReady = false;
+  let composingReady = false;
+  let gridCheckReady = false;
+  if (labelsReady) {
+    const panelWasHidden = labelPanel.hidden;
+    try {
+      toggleLabelPanel(true);
+      const originalName = elements.labelName.value;
+      elements.labelName.focus();
+      elements.labelName.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', bubbles: true, cancelable: true }));
+      shortcutInputReady = !labelPanel.hidden;
+      window.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'c',
+        bubbles: true,
+        cancelable: true,
+        isComposing: true,
+      }));
+      composingReady = !labelPanel.hidden;
+      elements.labelName.value = originalName;
+    } finally {
+      if (panelWasHidden) toggleLabelPanel(false);
+      else toggleLabelPanel(true);
+    }
+
+    const originalMode = state.mode;
+    const originalViewMode = state.viewMode;
+    const originalTransformIndex = state.annotationTransformIndex;
+    try {
+      state.viewMode = 'single';
+      state.mode = 'after';
+      const blockedOnB = gridWriteBlocked({ mismatch: true, maskMismatch: false });
+      state.mode = 'before';
+      const allowedOnA = !gridWriteBlocked({ mismatch: true, maskMismatch: false });
+      state.viewMode = 'compare';
+      state.annotationTransformIndex = 1;
+      const blockedCompareB = gridWriteBlocked({ mismatch: true, maskMismatch: false });
+      state.annotationTransformIndex = 0;
+      const allowedCompareA = !gridWriteBlocked({ mismatch: true, maskMismatch: false });
+      const blockedByMask = gridWriteBlocked({ mismatch: false, maskMismatch: true });
+      gridCheckReady = blockedOnB && allowedOnA && blockedCompareB && allowedCompareA && blockedByMask;
+    } finally {
+      state.mode = originalMode;
+      state.viewMode = originalViewMode;
+      state.annotationTransformIndex = originalTransformIndex;
+    }
+  }
+
   return {
-    ok: domReady && labelsReady && pathToggleReady && swapButtonReady && blinkSpeedReady,
+    ok: domReady && labelsReady && pathToggleReady && swapButtonReady && blinkSpeedReady
+      && hiDpiReady && shortcutModuleReady && bridgeReady && toolbarPopoverReady && toolbarNoScroll
+      && shortcutInputReady && composingReady && gridCheckReady,
     domReady,
     labelsReady,
     pathToggleReady,
     swapButtonReady,
     blinkSpeedReady,
+    hiDpiReady,
+    shortcutModuleReady,
+    bridgeReady,
+    toolbarPopoverReady,
+    toolbarNoScroll,
+    shortcutInputReady,
+    composingReady,
+    gridCheckReady,
   };
 };
 
@@ -1686,6 +2586,214 @@ window.__APP_RENDER_TEST__ = async (settings) => {
       polygonModeReady,
     };
   }
+  let overlayCacheTest = null;
+  if (settings?.overlayCacheTest && currentPair()) {
+    const pair = currentPair();
+    const originalMode = state.mode;
+    const originalViewMode = state.viewMode;
+    const originalOpacity = state.maskOpacity;
+    const originalZoom = state.zoom;
+    const originalPanX = state.panX;
+    const originalPanY = state.panY;
+    let createdMask = false;
+    try {
+      resetAnnotation();
+      state.viewMode = 'single';
+      state.mode = 'after';
+      state.annotationTransformIndex = 0;
+      state.showMask = true;
+      state.zoom = 1;
+      state.panX = 0;
+      state.panY = 0;
+      state.fastRender = false;
+      await render();
+      if (!pair.maskPath && state.settings.maskDir) {
+        const transform = state.transforms[0];
+        const previousUrl = pair.maskUrl;
+        const result = await api.paintPolygon({
+          pairName: pair.name,
+          maskPath: pair.maskPath,
+          maskDir: state.settings.maskDir,
+          sourceSize: { width: transform.sourceWidth, height: transform.sourceHeight },
+          points: [
+            { x: transform.sourceWidth * 0.2, y: transform.sourceHeight * 0.2 },
+            { x: transform.sourceWidth * 0.8, y: transform.sourceHeight * 0.2 },
+            { x: transform.sourceWidth * 0.8, y: transform.sourceHeight * 0.8 },
+            { x: transform.sourceWidth * 0.2, y: transform.sourceHeight * 0.8 },
+          ],
+          color: '#18C060',
+        });
+        pair.maskPath = result.maskPath;
+        pair.maskUrl = result.maskUrl;
+        removeCachedImage(previousUrl);
+        state.showMask = true;
+        createdMask = true;
+      }
+      clearMaskOverlayCache();
+      const buildStart = maskOverlayBuilds;
+      await render();
+      const buildsOnce = maskOverlayBuilds - buildStart;
+      let overlayPixelsReady = true;
+      if (createdMask) {
+        const transform = state.transforms[0];
+        const centerX = Math.round(transform.left + transform.displayWidth * 0.5);
+        const centerY = Math.round(transform.top + transform.displayHeight * 0.5);
+        const center = ctx.getImageData(centerX, centerY, 1, 1).data;
+        let edgeReady = false;
+        const edgeX = Math.round(transform.left + transform.displayWidth * 0.2);
+        for (let offset = -6; offset <= 6; offset += 1) {
+          const sample = ctx.getImageData(edgeX + offset, centerY, 1, 1).data;
+          if (sample[0] > 200 && sample[1] < 60 && sample[2] < 60) {
+            edgeReady = true;
+            break;
+          }
+        }
+        overlayPixelsReady = center[1] > 100 && edgeReady;
+      }
+      await render();
+      const buildsTwice = maskOverlayBuilds - buildStart;
+      state.maskOpacity = originalOpacity === 46 ? 20 : 46;
+      await render();
+      const buildsAfterOpacity = maskOverlayBuilds - buildStart;
+      const sizeInfo = await ensurePairSizeInfo(pair);
+      if (!sizeInfo?.mismatch) {
+        state.mode = 'before';
+        await render();
+      }
+      const buildsAfterPhase = maskOverlayBuilds - buildStart;
+      overlayCacheTest = {
+        ok: buildsOnce > 0 && buildsTwice === buildsOnce
+          && buildsAfterOpacity === buildsOnce && buildsAfterPhase === buildsOnce
+          && overlayPixelsReady,
+        buildsOnce,
+        buildsTwice,
+        buildsAfterOpacity,
+        buildsAfterPhase,
+        overlayPixelsReady,
+        cacheSize: maskOverlayCache.size,
+      };
+    } finally {
+      state.maskOpacity = originalOpacity;
+      state.mode = originalMode;
+      state.viewMode = originalViewMode;
+      state.zoom = originalZoom;
+      state.panX = originalPanX;
+      state.panY = originalPanY;
+      resetAnnotation();
+      await render();
+    }
+  }
+
+  let blinkTest = null;
+  const blinkIterations = Math.max(0, Number(settings?.blinkIterations) || 0);
+  if (blinkIterations && currentPair()) {
+    const pair = currentPair();
+    const originalMode = state.mode;
+    const originalViewMode = state.viewMode;
+    const originalZoom = state.zoom;
+    const originalPanX = state.panX;
+    const originalPanY = state.panY;
+    try {
+      resetAnnotation();
+      state.viewMode = 'single';
+      state.mode = 'after';
+      state.annotationTransformIndex = 0;
+      state.showMask = true;
+      state.zoom = 1;
+      state.panX = 0;
+      state.panY = 0;
+      state.fastRender = false;
+      await render();
+      if (!pair.maskPath && state.settings.maskDir) {
+        const transform = state.transforms[0];
+        const previousUrl = pair.maskUrl;
+        const result = await api.paintPolygon({
+          pairName: pair.name,
+          maskPath: pair.maskPath,
+          maskDir: state.settings.maskDir,
+          sourceSize: { width: transform.sourceWidth, height: transform.sourceHeight },
+          points: [
+            { x: transform.sourceWidth * 0.2, y: transform.sourceHeight * 0.2 },
+            { x: transform.sourceWidth * 0.8, y: transform.sourceHeight * 0.2 },
+            { x: transform.sourceWidth * 0.8, y: transform.sourceHeight * 0.8 },
+            { x: transform.sourceWidth * 0.2, y: transform.sourceHeight * 0.8 },
+          ],
+          color: '#18C060',
+        });
+        pair.maskPath = result.maskPath;
+        pair.maskUrl = result.maskUrl;
+        removeCachedImage(previousUrl);
+        await render();
+      }
+      state.mode = 'before';
+      await render();
+      state.mode = 'after';
+      await render();
+      const buildStart = maskOverlayBuilds;
+      const samples = [];
+      for (let index = 0; index < blinkIterations; index += 1) {
+        state.mode = index % 2 === 0 ? 'before' : 'after';
+        const started = performance.now();
+        await render();
+        samples.push(performance.now() - started);
+      }
+      const builds = maskOverlayBuilds - buildStart;
+      samples.sort((left, right) => left - right);
+      const averageMs = samples.reduce((sum, value) => sum + value, 0) / samples.length;
+      const p95Ms = samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.95))];
+      blinkTest = {
+        ok: Boolean(pair.maskPath) && builds === 0 && p95Ms <= 150,
+        iterations: blinkIterations,
+        builds,
+        averageMs: Math.round(averageMs * 10) / 10,
+        p95Ms: Math.round(p95Ms * 10) / 10,
+        maxMs: Math.round(samples[samples.length - 1] * 10) / 10,
+      };
+    } finally {
+      resetAnnotation();
+      state.mode = originalMode;
+      state.viewMode = originalViewMode;
+      state.zoom = originalZoom;
+      state.panX = originalPanX;
+      state.panY = originalPanY;
+      await render();
+    }
+  }
+
+  let samPreviewTest = null;
+  if (settings?.samPreviewTest && currentPair()) {
+    resetAnnotation();
+    state.viewMode = 'single';
+    state.mode = 'after';
+    state.annotationTransformIndex = 0;
+    state.showMask = false;
+    await render();
+    const transform = state.transforms[0];
+    state.annotationMode = true;
+    state.annotationAction = 'sam';
+    state.annotationPoints = [{
+      x: transform.sourceWidth / 2,
+      y: transform.sourceHeight / 2,
+    }];
+    state.samMask = new Uint8Array(32 * 32);
+    state.samMask[0] = 1;
+    state.samMaskSize = { width: 32, height: 32 };
+    const buildStart = samPreviewBuilds;
+    drawAnnotationPreview();
+    const buildsOnce = samPreviewBuilds - buildStart;
+    drawAnnotationPreview();
+    const buildsTwice = samPreviewBuilds - buildStart;
+    samPreviewTest = {
+      ok: samScratch.width === 32 && samScratch.height === 32 && buildsOnce > 0 && buildsTwice === buildsOnce,
+      previewSize: { width: samScratch.width, height: samScratch.height },
+      sourceSize: { width: transform.sourceWidth, height: transform.sourceHeight },
+      buildsOnce,
+      buildsTwice,
+    };
+    resetAnnotation();
+    await render();
+  }
+
   let panBenchmark = null;
   const panIterations = Math.max(0, Number(settings?.panIterations) || 0);
   if (panIterations) {
@@ -1821,6 +2929,318 @@ window.__APP_RENDER_TEST__ = async (settings) => {
       expectedIndex: rapidNavigationSteps % state.pairs.length,
     };
   }
+  let dimensionCheck = null;
+  if (settings?.dimensionTest && currentPair()) {
+    const pair = currentPair();
+    const info = await ensurePairSizeInfo(pair);
+    const originalMode = state.mode;
+    const originalViewMode = state.viewMode;
+    const originalTransformIndex = state.annotationTransformIndex;
+    try {
+      state.viewMode = 'single';
+      state.mode = 'after';
+      state.annotationTransformIndex = 0;
+      const blockedOnB = !(await ensureWritableMaskGrid(pair));
+      state.mode = 'before';
+      const allowedOnA = await ensureWritableMaskGrid(pair);
+      state.viewMode = 'compare';
+      state.annotationTransformIndex = 1;
+      const blockedCompareB = !(await ensureWritableMaskGrid(pair));
+      state.annotationTransformIndex = 0;
+      const allowedCompareA = await ensureWritableMaskGrid(pair);
+      dimensionCheck = {
+        ok: Boolean(info?.mismatch) && blockedOnB && allowedOnA && blockedCompareB && allowedCompareA,
+        mismatch: Boolean(info?.mismatch),
+        before: info?.before || null,
+        after: info?.after || null,
+        blockedOnB,
+        allowedOnA,
+        blockedCompareB,
+        allowedCompareA,
+      };
+    } finally {
+      state.mode = originalMode;
+      state.viewMode = originalViewMode;
+      state.annotationTransformIndex = originalTransformIndex;
+    }
+  }
+
+  let normalizeTest = null;
+  if (settings?.normalizeTest && currentPair()) {
+    const pair = currentPair();
+    const info = await ensurePairSizeInfo(pair);
+    if (info?.maskMismatch) {
+      const result = await api.normalizeMask({
+        maskPath: pair.maskPath,
+        maskDir: state.settings.maskDir,
+        pairName: pair.name,
+        sourceSize: { width: info.before.width, height: info.before.height },
+      });
+      const after = await api.imageMetadata(result.maskPath);
+      const previousUrl = pair.maskUrl;
+      pair.maskPath = result.maskPath;
+      pair.maskUrl = result.maskUrl;
+      removeCachedImage(previousUrl);
+      state.sizeCheck = null;
+      state.showMask = true;
+      normalizeTest = {
+        ok: after.width === info.before.width && after.height === info.before.height
+          && result.maskPath.toLowerCase().endsWith('.png'),
+        before: info.mask,
+        after,
+        maskPath: result.maskPath,
+      };
+      await render();
+    } else {
+      normalizeTest = { ok: false, reason: 'no mask mismatch' };
+    }
+  }
+
+  let undoTest = null;
+  if (settings?.undoTest && currentPair()) {
+    const pair = currentPair();
+    const originalMode = state.mode;
+    const originalViewMode = state.viewMode;
+    try {
+      resetAnnotation();
+      state.viewMode = 'single';
+      state.mode = 'after';
+      state.annotationTransformIndex = 0;
+      state.showMask = true;
+      await render();
+      const transform = state.transforms[0];
+      state.annotationMode = true;
+      state.annotationAction = 'add';
+      state.annotationPoints = [
+        { x: transform.sourceWidth * 0.2, y: transform.sourceHeight * 0.2 },
+        { x: transform.sourceWidth * 0.8, y: transform.sourceHeight * 0.2 },
+        { x: transform.sourceWidth * 0.8, y: transform.sourceHeight * 0.8 },
+        { x: transform.sourceWidth * 0.2, y: transform.sourceHeight * 0.8 },
+      ];
+      await finishPolygon();
+      const created = Boolean(pair.maskPath);
+      const undone = await undoMaskEdit();
+      const cleared = !pair.maskPath && !pair.maskUrl;
+      const secondUndo = await undoMaskEdit();
+      undoTest = { ok: created && undone && cleared && !secondUndo, created, undone, cleared, secondUndo };
+    } finally {
+      resetAnnotation();
+      state.mode = originalMode;
+      state.viewMode = originalViewMode;
+      await render();
+    }
+  }
+
+  let undoExistingTest = null;
+  if (settings?.undoExistingTest && currentPair() && state.settings.maskDir) {
+    const pair = currentPair();
+    const originalMode = state.mode;
+    const originalViewMode = state.viewMode;
+    try {
+      resetAnnotation();
+      state.viewMode = 'single';
+      state.mode = 'after';
+      state.annotationTransformIndex = 0;
+      state.showMask = true;
+      await render();
+      const transform = state.transforms[0];
+      const sourceSize = { width: transform.sourceWidth, height: transform.sourceHeight };
+      const points = [
+        { x: sourceSize.width * 0.2, y: sourceSize.height * 0.2 },
+        { x: sourceSize.width * 0.8, y: sourceSize.height * 0.2 },
+        { x: sourceSize.width * 0.8, y: sourceSize.height * 0.8 },
+        { x: sourceSize.width * 0.2, y: sourceSize.height * 0.8 },
+      ];
+      let result = await api.paintPolygon({
+        pairName: pair.name,
+        maskPath: pair.maskPath,
+        maskDir: state.settings.maskDir,
+        sourceSize,
+        points,
+        color: '#FF0000',
+      });
+      removeCachedImage(pair.maskUrl);
+      pair.maskPath = result.maskPath;
+      pair.maskUrl = result.maskUrl;
+      await render();
+      const sampleMaskColor = async (url) => {
+        const image = await loadImage(url);
+        const sampleCanvas = document.createElement('canvas');
+        sampleCanvas.width = image.naturalWidth;
+        sampleCanvas.height = image.naturalHeight;
+        const sampleContext = sampleCanvas.getContext('2d');
+        sampleContext.drawImage(image, 0, 0);
+        const data = sampleContext.getImageData(
+          Math.floor(image.naturalWidth / 2),
+          Math.floor(image.naturalHeight / 2),
+          1,
+          1,
+        ).data;
+        return [data[0], data[1], data[2]];
+      };
+      const beforeColor = await sampleMaskColor(pair.maskUrl);
+      result = await api.paintPolygon({
+        pairName: pair.name,
+        maskPath: pair.maskPath,
+        maskDir: state.settings.maskDir,
+        sourceSize,
+        points,
+        color: '#00FF00',
+      });
+      removeCachedImage(pair.maskUrl);
+      pair.maskPath = result.maskPath;
+      pair.maskUrl = result.maskUrl;
+      await render();
+      const changedColor = await sampleMaskColor(pair.maskUrl);
+      const undone = await undoMaskEdit();
+      const restoredColor = await sampleMaskColor(pair.maskUrl);
+      undoExistingTest = {
+        ok: undone
+          && beforeColor[0] > 200 && beforeColor[1] < 30
+          && changedColor[1] > 200 && changedColor[0] < 30
+          && restoredColor[0] > 200 && restoredColor[1] < 30,
+        undone,
+        beforeColor,
+        changedColor,
+        restoredColor,
+      };
+    } finally {
+      resetAnnotation();
+      state.mode = originalMode;
+      state.viewMode = originalViewMode;
+      await render();
+    }
+  }
+
+  let recycleTest = null;
+  if (settings?.recycleTest && currentPair()) {
+    const pair = currentPair();
+    const deleted = await api.deletePair({ pair, ...state.settings });
+    const restored = await api.undoDelete(state.settings);
+    recycleTest = {
+      ok: Boolean(deleted?.deleted && restored && restored.beforePath === pair.beforePath),
+      deletedRoot: deleted?.deletedRoot || '',
+      restored: Boolean(restored),
+    };
+    await render();
+  }
+
+  let reviewTest = null;
+  if (settings?.reviewTest && currentPair()) {
+    const pair = currentPair();
+    const originalEntries = { ...state.reviewEntries };
+    try {
+      if (state.reviewEntries[pair.name]) await toggleReviewed();
+      const before = Boolean(state.reviewEntries[pair.name]);
+      await toggleReviewed();
+      const after = Boolean(state.reviewEntries[pair.name]);
+      const loaded = await api.loadReview(state.settings);
+      const persisted = Boolean(loaded.entries?.[pair.name]);
+      await toggleReviewed();
+      const reverted = !state.reviewEntries[pair.name];
+      reviewTest = { ok: !before && after && persisted && reverted, before, after, persisted, reverted };
+    } finally {
+      state.reviewEntries = originalEntries;
+      await api.saveReview({ ...state.settings, entries: originalEntries }).catch(() => {});
+      updateButtons();
+      updateStatus();
+    }
+  }
+
+  let reviewNavTest = null;
+  if (settings?.reviewNavTest && state.pairs.length >= 2) {
+    const originalEntries = { ...state.reviewEntries };
+    const originalIndex = state.index;
+    try {
+      state.index = 0;
+      if (state.reviewEntries[state.pairs[0].name]) await toggleReviewed();
+      await toggleReviewed();
+      const markedCurrent = Boolean(state.reviewEntries[state.pairs[0].name]);
+      nextUnreviewed();
+      reviewNavTest = {
+        ok: markedCurrent && state.index !== 0,
+        markedCurrent,
+        targetIndex: state.index,
+      };
+    } finally {
+      state.reviewEntries = originalEntries;
+      state.index = originalIndex;
+      await api.saveReview({ ...state.settings, entries: originalEntries }).catch(() => {});
+      updateButtons();
+      updateStatus();
+    }
+  }
+
+  let statsTest = null;
+  if (settings?.statsTest && currentPair() && state.settings.maskDir) {
+    const pair = currentPair();
+    try {
+      resetAnnotation();
+      state.viewMode = 'single';
+      state.mode = 'after';
+      state.annotationTransformIndex = 0;
+      state.showMask = true;
+      await render();
+      if (!pair.maskPath) {
+        const transform = state.transforms[0];
+        const previousUrl = pair.maskUrl;
+        const result = await api.paintPolygon({
+          pairName: pair.name,
+          maskPath: pair.maskPath,
+          maskDir: state.settings.maskDir,
+          sourceSize: { width: transform.sourceWidth, height: transform.sourceHeight },
+          points: [
+            { x: transform.sourceWidth * 0.2, y: transform.sourceHeight * 0.2 },
+            { x: transform.sourceWidth * 0.8, y: transform.sourceHeight * 0.2 },
+            { x: transform.sourceWidth * 0.8, y: transform.sourceHeight * 0.8 },
+            { x: transform.sourceWidth * 0.2, y: transform.sourceHeight * 0.8 },
+          ],
+          color: currentLabel().color,
+        });
+        removeCachedImage(previousUrl);
+        pair.maskPath = result.maskPath;
+        pair.maskUrl = result.maskUrl;
+        await render();
+      }
+      await openMaskStats();
+      const expectedColor = currentLabel().color.toUpperCase();
+      const row = state.statsRows.find((item) => item.color.toUpperCase() === expectedColor);
+      statsTest = {
+        ok: !elements.statsPanel.hidden && Boolean(row) && row.pixels > 0
+          && row.labelId === state.activeLabelId
+          && state.statsMeta?.nonBlackPixels >= row.pixels,
+        row: row || null,
+        total: state.statsMeta?.nonBlackPixels || 0,
+      };
+      closeMaskStats();
+    } finally {
+      resetAnnotation();
+      await render();
+    }
+  }
+
+  let loadInfoTest = null;
+  if (settings?.loadInfoTest) {
+    const recent = state.settings.recentDatasets || [];
+    const currentKey = `${state.settings.beforeDir}|${state.settings.afterDir}|${state.settings.maskDir}`.toLowerCase();
+    const recentReady = recent.some((item) => (
+      `${item.beforeDir}|${item.afterDir}|${item.maskDir}`.toLowerCase() === currentKey
+    ));
+    const detected = settings.datasetRoot
+      ? await api.detectDataset(settings.datasetRoot).catch(() => null)
+      : null;
+    loadInfoTest = {
+      ok: Boolean(state.settings.maskDir) && Boolean(state.loadSummary)
+        && state.loadSummary.pairedCount === state.pairs.length
+        && recentReady
+        && (!settings.datasetRoot || Boolean(detected)),
+      maskDir: state.settings.maskDir,
+      summary: state.loadSummary,
+      recentCount: recent.length,
+      detected,
+    };
+  }
+
   const panBenchmarkReady = !panBenchmark || panBenchmark.p95Ms <= 16.7;
   const pageSwitchBenchmarkReady = !pageSwitchBenchmark
     || (pageSwitchBenchmark.switchBlockingMs <= 16.7 && pageSwitchBenchmark.immediatePanBlockingMs <= 16.7);
@@ -1831,7 +3251,20 @@ window.__APP_RENDER_TEST__ = async (settings) => {
   const ok = state.pairs.length > 0 && !state.lastRenderError
     && nonBackground > sampled * 0.01 && afterRoutingReady && auxiliaryLineReady
     && (!interaction || interaction.ok) && panBenchmarkReady
-    && pageSwitchBenchmarkReady && rapidNavigationBenchmarkReady;
+    && pageSwitchBenchmarkReady && rapidNavigationBenchmarkReady
+    && (!dimensionCheck || dimensionCheck.ok)
+    && (!normalizeTest || normalizeTest.ok)
+    && (!undoTest || undoTest.ok)
+    && (!undoExistingTest || undoExistingTest.ok)
+    && (!recycleTest || recycleTest.ok)
+    && (!reviewTest || reviewTest.ok)
+    && (!reviewNavTest || reviewNavTest.ok)
+    && (!loadInfoTest || loadInfoTest.ok)
+    && (!statsTest || statsTest.ok)
+    && (!overlayCacheTest || overlayCacheTest.ok)
+    && (!blinkTest || blinkTest.ok)
+    && (!samPreviewTest || samPreviewTest.ok)
+    && imageCacheBytes <= IMAGE_CACHE_BUDGET_BYTES;
   return {
     ok,
     pairs: state.pairs.length,
@@ -1853,6 +3286,28 @@ window.__APP_RENDER_TEST__ = async (settings) => {
     pageSwitchBenchmarkReady,
     rapidNavigationBenchmark,
     rapidNavigationBenchmarkReady,
+    dimensionCheck,
+    normalizeTest,
+    undoTest,
+    undoExistingTest,
+    recycleTest,
+    reviewTest,
+    reviewNavTest,
+    loadInfoTest,
+    statsTest,
+    overlayCacheTest,
+    blinkTest,
+    samPreviewTest,
+    maskOverlayBuilds,
+    maskOverlayCacheEntries: maskOverlayCache.size,
+    imageCacheBytes,
+    imageCacheEntries: imageCache.size,
+    imageCacheHits,
+    imageCacheMisses,
+    imageCacheHitRate: imageCacheHits + imageCacheMisses
+      ? Math.round((imageCacheHits / (imageCacheHits + imageCacheMisses)) * 1000) / 1000
+      : 0,
+    samPreviewBuilds,
   };
 };
 

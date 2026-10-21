@@ -4,7 +4,7 @@
 
 **A desktop tool for bi-temporal remote-sensing image change inspection — flicker comparison, 256-color mask annotation, and offline AI-assisted selection.**
 
-[![Version](https://img.shields.io/badge/version-3.3.4-blue)](../../releases)
+[![Version](https://img.shields.io/badge/version-3.6.5-blue)](../../releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-lightgrey)](../../releases)
 [![Built with](https://img.shields.io/badge/Electron-43%20%2B%20MobileSAM%20ONNX-9cf)](https://github.com/ChaoningZhang/MobileSAM)
@@ -33,7 +33,7 @@ Everything runs **fully offline** — images never leave the machine.
 - **256 labels**, each with its own color, name, and a **custom hotkey** (single keys or combos like `Ctrl+Alt+1`)
 - Polygon annotation (`Q`) with guide line and edge snapping; Enter or right-click to commit, `Backspace` to remove the last point
 - Connected-region delete by color (`E`), plus `Shift`+click to erase with a polygon
-- Labels live in `mask_labels.json`; if the install directory is read-only, config safely falls back to the user profile
+- Labels live in the per-user config directory (`mask_labels.json`); the bundled file is only the first-run seed, so upgrades do not overwrite custom labels
 
 **AI-assisted selection (MobileSAM, offline)**
 - Bundled MobileSAM ONNX models (encoder + quantized decoder) run locally via `onnxruntime-node` — no Python, no GPU, no upload
@@ -42,38 +42,57 @@ Everything runs **fully offline** — images never leave the machine.
 - SAM outlines what the clicks suggest — whether it is a *real* temporal change stays a human decision
 
 **Safe data workflow**
-- `Delete` moves the current A/B/Mask group into `deleted_pairs/` (recycle bin), `U`/`Ctrl+Z` restores it; `Shift+Delete` removes permanently with confirmation
-- Mask is always saved with the same filename as the A/B pair
+- `Delete` moves the current A/B/Mask group into `deleted_pairs/` (recycle bin); `U` restores it, including after an application restart
+- `Ctrl+Z` undoes the latest mask edit on the current image within the current session; when no mask edit is available it falls back to restoring the last deleted group
+- `Shift+Delete` removes permanently with confirmation
+- Masks use the same stem as the A/B pair and are written as lossless PNG; legacy JPG/BMP masks are converted to PNG on their first edit
+
+**Production workflow**
+- Dataset-level review state in `review_state.json`; the status bar shows annotated/reviewed counts; `N` jumps to the next unprocessed image, `M` marks or clears “reviewed / unchanged”
+- Load summary reports A/B/Mask file counts and unmatched files; the sibling Mask folder is auto-detected; recent datasets and drag-and-drop dataset roots are supported
+- Label configurations can be imported/exported; changing a label color warns that existing masks are not recolored
+- Current-mask statistics break pixels down by label and export to CSV, with off-palette colors listed separately
+- Window bounds are remembered; the tray menu opens the local log directory
 
 **Built for 4K imagery**
 - Rapid page-through renders only the frame you stop on, renders are cancelable, and interaction uses a lightweight preview that snaps back to full resolution when you pause
-- Recently decoded images are cached with an LRU policy so memory doesn't grow with the dataset
-- Mask saving and large connected-region deletes run async in the main process — the UI stays responsive
+- Mask fill and red-outline layers are cached per view, so flicker, opacity changes and mask toggling reuse them instead of reprocessing every pixel
+- Recently decoded images use a 384 MB byte-budget LRU (preview bitmaps included), so memory stays bounded on large datasets
+- Mask edits use a main-process raw-mask cache and bounding-box compositing; large connected-region deletes run asynchronously
+- Canvas renders at the device pixel ratio for crisp imagery on 125%/150%/200% Windows scaling
+- SAM previews and IPC use the model-resolution mask instead of expanding to the source size
 
 ## Data layout
 
 ```
 dataset/
-├─ A/        # phase-1 images
-├─ B/        # phase-2 images (same filenames as A/)
-└─ Mask/     # output masks (same filenames as A/B)
+├─ A/                 # phase-1 images
+├─ B/                 # phase-2 images (same filenames as A/)
+├─ Mask/              # output masks (same stem as A/B, lossless PNG)
+├─ review_state.json  # reviewed/unchanged state (optional, generated)
+└─ deleted_pairs/     # recycle folder + manifest.json (generated)
 ```
 
 Supported formats: `png`, `jpg`, `jpeg`, `tif`, `tiff`, `bmp`, `webp`.
 Existing Mask folders and `mask_labels.json` from older versions work as-is.
+When A and B have different pixel dimensions, annotation is restricted to phase A to prevent silent mask-grid distortion.
 
 ### Mask format
 
 - A label's color **is** its class value: annotation pixels are written in the label's exact RGB.
+- New masks are always written as lossless PNG, even when the source pair is `.jpg` (`tile.jpg` → `Mask/tile.png`).
+- A legacy `.jpg`/`.jpeg`/`.bmp` mask is copied into a lossless PNG on its first edit; the original file is kept.
+- If an existing mask has a different size than phase A, the app asks for confirmation before nearest-neighbor rescaling it to the A grid.
 - Background is always pure black `(0, 0, 0)`.
 - The red outline shown in the UI is view-only and never written to the mask.
 - Any non-black color can be used as a label, including pure white.
+- Legacy JPEG masks may contain palette drift from earlier lossy writes. Audit them with `pnpm mask:convert <MaskDir> --dry-run`, then run the same command without `--dry-run` to rewrite them as exact-color PNG.
 
 ## Getting started
 
 ### End users
 
-Grab the latest installer (NSIS, ~155 MB with models bundled) from the [Releases](../../releases) page and follow the wizard. The app starts maximized; closing the window hides it to the system tray — right-click the tray icon to quit for real.
+Grab the latest installer (NSIS, ~141 MB with models bundled) from the [Releases](../../releases) page and follow the wizard. The app maximizes on first launch and then remembers its window bounds. Closing the window hides it to the system tray — right-click the tray icon to quit for real.
 
 ### Developers
 
@@ -91,6 +110,8 @@ pnpm start
 ```bash
 pnpm test         # Node unit tests
 pnpm test:smoke   # in-app self test
+pnpm mask:convert <MaskDir> --dry-run  # audit mask palette
+pnpm mask:convert <MaskDir>            # convert legacy JPG/BMP masks to PNG
 pnpm build        # Windows NSIS installer -> release/
 ```
 
@@ -108,6 +129,8 @@ pnpm build        # Windows NSIS installer -> release/
 |-----|--------|
 | `A` / `←` | Previous image |
 | `D` / `→` | Next image (rapid paging renders only the final frame) |
+| `N` | Next unannotated/unreviewed image |
+| `M` | Mark or clear the current image's review state |
 | `Space` / `Tab` | Toggle A/B phase |
 | `B` | Flicker A/B |
 | `V` | Side-by-side comparison |
@@ -119,7 +142,8 @@ pnpm build        # Windows NSIS installer -> release/
 | `F` | AI selection (MobileSAM) |
 | `Delete` | Move group to `deleted_pairs/` |
 | `Shift+Delete` | Delete permanently (confirmed) |
-| `U` / `Ctrl+Z` | Undo delete |
+| `U` | Undo the last delete |
+| `Ctrl+Z` | Undo the latest mask edit in this session; fall back to undoing a delete |
 | `R` / `0` | Reset view |
 | `+` / `-` / wheel | Zoom |
 | Middle-drag | Pan |
@@ -134,9 +158,11 @@ Per-label hotkeys are recorded in the label manager (`C`) and work *during* poly
 ```
 ├─ electron/              # Electron app
 │  ├─ main.js             # main process: windows, tray, dialogs, mask IO
-│  ├─ core/               # pairs, labels, mask-service, sam-service, settings, coordinates
+│  ├─ core/               # pairs, labels, shortcuts, mask-service, review, logger, window state
 │  ├─ models/             # MobileSAM ONNX weights + license (committed)
 │  └─ tests/              # node --test unit tests
+├─ .github/workflows/     # CI: unit tests + Electron self test
+├─ scripts/convert-masks.js # batch palette audit / legacy mask conversion
 ├─ pair_change_viewer.py  # legacy tkinter version (v2.x), kept for reference
 ├─ mask_core.py           # shared mask logic for the Python side (pytest)
 ├─ mask_labels.json       # default 256-label palette

@@ -1,10 +1,16 @@
 'use strict';
 
+const fs = require('node:fs/promises');
+const path = require('node:path');
 const sharp = require('sharp');
 const ort = require('onnxruntime-node');
 
 const MODEL_LONG_SIDE = 1024;
 const LOW_RES_SIZE = 256;
+
+function embeddingCacheKey(imagePath, stat) {
+  return `${path.resolve(imagePath)}|${Math.round(stat.mtimeMs)}|${stat.size}`;
+}
 
 function validateSize(size) {
   const width = Number(size?.width);
@@ -53,11 +59,12 @@ function restoreMask(modelMask, modelSize, sourceSize) {
 }
 
 class SamService {
-  constructor(modelPaths) {
+  constructor(modelPaths, options = {}) {
     this.modelPaths = modelPaths;
     this.encoder = null;
     this.decoder = null;
-    this.prepared = null;
+    this.embeddingCache = new Map();
+    this.maxEmbeddings = Math.max(1, Number(options.maxEmbeddings) || 3);
   }
 
   async loadSessions() {
@@ -75,9 +82,22 @@ class SamService {
     }
   }
 
-  async prepareImage(imagePath) {
+  async prepareEntry(imagePath) {
     if (!imagePath) throw new Error('SAM 图像路径不能为空');
-    if (this.prepared?.imagePath === imagePath) return this.prepared.summary;
+    let stat;
+    try {
+      stat = await fs.stat(imagePath);
+    } catch (error) {
+      throw new Error(`无法读取 SAM 图像：${error.message}`);
+    }
+    const key = embeddingCacheKey(imagePath, stat);
+    const cached = this.embeddingCache.get(key);
+    if (cached) {
+      this.embeddingCache.delete(key);
+      this.embeddingCache.set(key, cached);
+      return cached;
+    }
+
     await this.loadSessions();
     const metadata = await sharp(imagePath).metadata();
     const sourceSize = validateSize(metadata);
@@ -94,13 +114,22 @@ class SamService {
       input_image: new ort.Tensor('float32', input, [fit.height, fit.width, 3]),
     });
     const summary = { imagePath, sourceSize, modelSize: { width: fit.width, height: fit.height } };
-    this.prepared = { imagePath, sourceSize, fit, embedding: result.image_embeddings, summary };
-    return summary;
+    const entry = { key, imagePath, sourceSize, fit, embedding: result.image_embeddings, summary };
+    this.embeddingCache.set(key, entry);
+    while (this.embeddingCache.size > this.maxEmbeddings) {
+      this.embeddingCache.delete(this.embeddingCache.keys().next().value);
+    }
+    return entry;
+  }
+
+  async prepareImage(imagePath) {
+    const entry = await this.prepareEntry(imagePath);
+    return entry.summary;
   }
 
   async predict({ imagePath, points }) {
-    await this.prepareImage(imagePath);
-    const { fit, sourceSize, embedding } = this.prepared;
+    const entry = await this.prepareEntry(imagePath);
+    const { fit, sourceSize, embedding } = entry;
     const prompts = decoderPrompts(points, fit);
     const result = await this.decoder.run({
       image_embeddings: embedding,
@@ -113,9 +142,13 @@ class SamService {
     const maskTensor = result.masks;
     const height = maskTensor.dims[maskTensor.dims.length - 2];
     const width = maskTensor.dims[maskTensor.dims.length - 1];
-    const mask = restoreMask(maskTensor.data, { width, height }, sourceSize);
+    const mask = new Uint8Array(width * height);
+    for (let index = 0; index < mask.length; index += 1) {
+      mask[index] = maskTensor.data[index] > 0 ? 1 : 0;
+    }
     return {
       mask,
+      maskSize: { width, height },
       width: sourceSize.width,
       height: sourceSize.height,
       score: Number(result.iou_predictions?.data?.[0] ?? 0),
@@ -123,4 +156,4 @@ class SamService {
   }
 }
 
-module.exports = { SamService, decoderPrompts, fitImageToModel, restoreMask };
+module.exports = { SamService, decoderPrompts, embeddingCacheKey, fitImageToModel, restoreMask };

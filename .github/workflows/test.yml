@@ -1,0 +1,34 @@
+name: test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    env:
+      ELECTRON_USER_DATA_DIR: ${{ github.workspace }}/.test-profile-ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Unit tests
+        run: pnpm test
+      - name: Electron self test
+        run: pnpm test:smoke
+      - name: Clean test profile
+        if: always()
+        shell: pwsh
+        run: Remove-Item -Recurse -Force .test-profile-ci -ErrorAction SilentlyContinue

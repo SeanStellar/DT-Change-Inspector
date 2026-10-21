@@ -32,6 +32,10 @@ test('normalizes shortcuts and blocks application shortcuts', () => {
   assert.equal(isReservedShortcut('space'), true);
   assert.equal(isReservedShortcut('x'), true);
   assert.equal(isReservedShortcut('w'), true);
+  assert.equal(isReservedShortcut('f'), true);
+  assert.equal(isReservedShortcut('shift+e'), true);
+  assert.equal(isReservedShortcut('n'), true);
+  assert.equal(isReservedShortcut('m'), true);
   assert.equal(isReservedShortcut('F3'), false);
 });
 

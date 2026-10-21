@@ -5,6 +5,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 
+const { RESERVED_SHORTCUTS } = require('../../electron/core/shortcuts');
+
 const root = path.resolve(__dirname, '..', '..');
 
 test('desktop lifecycle and installer expose requested behavior', async () => {
@@ -28,17 +30,33 @@ test('desktop lifecycle and installer expose requested behavior', async () => {
     assert.match(renderer, new RegExp(`<option value="${interval}"`));
   }
   assert.match(renderer, /id="blink-button"[\s\S]*id="blink-speed"[\s\S]*id="compare-button"/);
-  assert.ok(renderer.includes('<button id="replace-color-button" data-action="replace-color">替换颜色 [W]</button>'));
-  assert.ok(renderer.includes('<button id="sam-button" data-action="sam">AI 圈选 [F]</button>'));
+  assert.ok(renderer.includes('<button id="replace-color-button" data-action="replace-color" title="替换颜色 [W]">替换颜色</button>'));
+  assert.ok(renderer.includes('<button id="sam-button" data-action="sam" title="AI 圈选 [F]">AI 圈选</button>'));
   assert.match(renderer, /id="swap-button"[\s\S]*data-action="swap"/);
-  assert.match(renderer, /annotation-coordinates\.js[\s\S]*app\.js/);
+  assert.match(renderer, /id="fill-popover"/);
+  assert.match(renderer, /id="more-popover"/);
+  assert.match(renderer, /id="blink-speed-popover"/);
+  assert.match(renderer, /shortcuts\.js[\s\S]*annotation-coordinates\.js[\s\S]*app\.js/);
+  assert.match(app, /window\.shortcutUtils/);
   assert.match(preload, /swapPairFiles:[\s\S]*pair:swap-files/);
   assert.match(preload, /replaceConnectedColor:[\s\S]*mask:replace-connected-color/);
   assert.match(preload, /prepareSamImage:[\s\S]*sam:prepare-image/);
   assert.match(preload, /predictSamMask:[\s\S]*sam:predict/);
   assert.match(preload, /mergeBinaryMask:[\s\S]*mask:merge-binary/);
   assert.match(main, /ipcMain\.handle\('pair:swap-files'/);
-  assert.match(main, /maskPathForPair\(value\.maskDir, value\.pairName\)/);
+  assert.match(main, /resolveMaskTarget\(value\)/);
+  assert.match(main, /ipcMain\.handle\('mask:undo'/);
+  assert.match(main, /loadLabelDocument\(/);
+  assert.match(main, /appendDeletedEntry\(deletedRoot/);
+  assert.match(preload, /undoMaskEdit:[\s\S]*mask:undo/);
+  assert.match(preload, /undoDelete: \(value\)[\s\S]*pair:undo-delete/);
+  assert.match(app, /ensurePairSizeInfo\(pair\)/);
+  assert.match(app, /ensureWritableMaskGrid\(/);
+  assert.match(app, /undoLastAction/);
+  assert.match(app, /if \(event\.isComposing\) return;/);
+  assert.ok(app.indexOf('const editable = event.target') < app.indexOf("shortcut === 'C'"));
+  assert.match(app, /state\.lastUndoType = 'mask'/);
+  assert.match(app, /state\.lastUndoType = 'delete'/);
   assert.ok(main.includes("ipcMain.handle('mask:replace-connected-color'"));
   assert.ok(main.includes("ipcMain.handle('sam:prepare-image'"));
   assert.ok(main.includes("ipcMain.handle('sam:predict'"));
@@ -70,9 +88,15 @@ test('desktop lifecycle and installer expose requested behavior', async () => {
   assert.ok(app.includes('reset: resetView'));
   assert.match(app, /shortcut === 'R' \|\| shortcut === '0'/);
   assert.match(app, /state\.showMask = true/);
-  assert.ok(app.includes('const fillAlpha = Math.round(255 * state.maskOpacity / 100)'));
-  assert.ok(app.includes('imageData.data[offset + 3] = visible ? fillAlpha : 0'));
-  assert.ok(app.includes('imageData.data[offset + 3] = 255'));
+  assert.match(app, /function buildMaskOverlay/);
+  assert.match(app, /function clearMaskOverlayCache/);
+  assert.match(app, /maskOverlayCache/);
+  assert.match(app, /globalAlpha = Math\.max\(0, Math\.min\(1, state\.maskOpacity \/ 100\)\)/);
+  assert.match(app, /const edgeRadius = Math\.max\(1, Math\.round\(scale\)\)/);
+  assert.match(app, /IMAGE_CACHE_BUDGET_BYTES/);
+  assert.match(app, /function trimImageCache/);
+  assert.match(app, /canvasBackingSize\(viewer\.clientWidth/);
+  assert.match(app, /state\.samMaskSize/);
   assert.match(app, /maskOpacity\.addEventListener\('input',[\s\S]*scheduleRender\(\)/);
   assert.match(app, /maskOpacity\.addEventListener\('change',[\s\S]*api\.saveSettings/);
   assert.match(app, /function restartBlinkTimer\(\)/);
@@ -85,7 +109,7 @@ test('desktop lifecycle and installer expose requested behavior', async () => {
   assert.match(app, /async function swapCurrentPairFiles\(\)/);
   assert.match(app, /shortcut === 'X'/);
   assert.match(app, /api\.swapPairFiles\(pair\)/);
-  assert.ok(app.includes("'W',"));
+  assert.equal(RESERVED_SHORTCUTS.has('W'), true);
   assert.ok(app.includes("'replace-color': () => toggleAnnotation('replace')"));
   assert.ok(app.includes("state.annotationAction === 'replace'"));
   assert.ok(app.includes("state.annotationAction === 'sam'"));

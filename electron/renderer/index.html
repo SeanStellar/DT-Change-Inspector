@@ -28,6 +28,12 @@
         <button data-choose="mask">选择</button>
         <button data-load>载入</button>
       </div>
+      <div class="recent-row">
+        <label for="recent-datasets">最近</label>
+        <select id="recent-datasets" aria-label="最近数据集">
+          <option value="">选择最近数据集…</option>
+        </select>
+      </div>
       <button id="path-panel-toggle" class="path-toggle" type="button" aria-expanded="false" title="展开或收起完整路径">展开</button>
     </section>
 
@@ -55,6 +61,11 @@
         <button id="capture-shortcut">录入快捷键</button>
         <button id="clear-shortcut">清除快捷键</button>
       </div>
+      <div class="label-tools">
+        <button id="import-labels">导入标签…</button>
+        <button id="export-labels">导出标签…</button>
+        <button id="mask-stats">当前 Mask 统计</button>
+      </div>
       <footer>
         <button id="save-label">保存标签</button>
         <button id="save-use-label" class="positive">保存并设为当前</button>
@@ -63,42 +74,91 @@
       </footer>
     </aside>
 
+    <aside id="stats-panel" class="stats-panel" hidden aria-label="Mask 统计">
+      <header>
+        <span>Mask 统计 <small id="stats-subtitle"></small></span>
+        <button id="stats-close" class="icon-button" title="关闭">×</button>
+      </header>
+      <div id="stats-list" class="stats-list"></div>
+      <footer>
+        <span id="stats-total"></span>
+        <button id="stats-export">导出 CSV</button>
+      </footer>
+    </aside>
+
     <nav class="toolbar" aria-label="功能栏">
-      <button id="mask-button" data-action="mask">Mask [S]</button>
-      <label class="mask-opacity-control" for="mask-opacity" title="调整标注区域填充透明度，红色边界保持清晰">
-        <span>填充</span>
-        <input id="mask-opacity" type="range" min="0" max="100" step="1" value="46" aria-label="Mask 填充透明度">
-        <output id="mask-opacity-value" for="mask-opacity">46%</output>
-      </label>
-      <button id="label-button" data-action="labels">标签 001 [C]</button>
-      <button id="annotate-button" data-action="annotate">彩色标注 [Q]</button>
-      <button id="erase-button" data-action="erase">删标注 [E]</button>
-      <button id="replace-color-button" data-action="replace-color">替换颜色 [W]</button>
-      <button id="sam-button" data-action="sam">AI 圈选 [F]</button>
-      <button id="prev-button" data-action="prev">←上一张 [A]</button>
-      <button id="next-button" data-action="next">下一张 [D]→</button>
-      <button id="phase-button" data-action="phase">时相 B [空格]</button>
-      <button id="blink-button" data-action="blink">闪烁 [B]</button>
-      <label class="blink-speed-control" for="blink-speed" title="调整 A、B 图像闪烁切换速度">
-        <span>闪速</span>
-        <select id="blink-speed" aria-label="闪烁速度">
-          <option value="150">极快 150ms</option>
-          <option value="250">快 250ms</option>
-          <option value="350" selected>标准 350ms</option>
-          <option value="600">慢 600ms</option>
-          <option value="1000">极慢 1000ms</option>
-        </select>
-      </label>
-      <button id="compare-button" data-action="compare">左右对比 [V]</button>
-      <button id="delete-button" class="danger" data-action="delete">删除 [Del]</button>
-      <button id="permanent-delete-button" class="danger strong" data-action="permanent-delete">彻删 [Shift+Del]</button>
-      <button id="undo-button" data-action="undo">撤销 [U/Ctrl+Z]</button>
-      <button id="reset-button" data-action="reset">重置 [R/0]</button>
-      <button id="swap-button" data-action="swap" title="互换当前同名 A、B 原始文件">互换 [X]</button>
+      <div class="tool-group">
+        <button id="mask-button" data-action="mask" title="显示 / 隐藏 Mask [S]">Mask</button>
+        <div class="tool-popover-anchor">
+          <button id="fill-button" class="tool-trigger" type="button" title="Mask 填充透明度" aria-haspopup="dialog" aria-expanded="false">填充 <span id="fill-summary">46%</span></button>
+          <div id="fill-popover" class="tool-popover" hidden>
+            <label for="mask-opacity">Mask 填充透明度 <output id="mask-opacity-value" for="mask-opacity">46%</output></label>
+            <input id="mask-opacity" type="range" min="0" max="100" step="1" value="46" aria-label="Mask 填充透明度">
+          </div>
+        </div>
+        <button id="label-button" data-action="labels" title="标签管理器 [C]">标签 001</button>
+      </div>
+
+      <span class="tool-separator"></span>
+
+      <div class="tool-group">
+        <button id="annotate-button" data-action="annotate" title="彩色多边形标注 [Q]">彩色标注</button>
+        <button id="erase-button" data-action="erase" title="删除标注 [E]；Shift+E 切换区域删除">删标注</button>
+        <button id="replace-color-button" data-action="replace-color" title="替换颜色 [W]">替换颜色</button>
+        <button id="sam-button" data-action="sam" title="AI 圈选 [F]">AI 圈选</button>
+      </div>
+
+      <span class="tool-separator"></span>
+
+      <div class="tool-group">
+        <button id="prev-button" data-action="prev" title="上一张 [A] / ←">上一张</button>
+        <button id="next-button" data-action="next" title="下一张 [D] / →">下一张</button>
+        <button id="next-unreviewed-button" data-action="next-unreviewed" title="跳到下一张未标注或未检查的图片 [N]">未检查</button>
+        <button id="mark-reviewed-button" data-action="mark-reviewed" title="标记或取消当前图片的检查状态 [M]">标记检查</button>
+      </div>
+
+      <span class="tool-separator"></span>
+
+      <div class="tool-group">
+        <button id="phase-button" data-action="phase" title="切换时相 [空格]">时相 B</button>
+        <button id="blink-button" data-action="blink" title="闪烁对比 [B]">闪烁</button>
+        <div class="tool-popover-anchor">
+          <button id="blink-speed-button" class="tool-trigger" type="button" title="闪烁速度" aria-haspopup="dialog" aria-expanded="false">闪速 <span id="blink-speed-summary">350ms</span></button>
+          <div id="blink-speed-popover" class="tool-popover" hidden>
+            <label for="blink-speed">闪烁切换间隔</label>
+            <select id="blink-speed" aria-label="闪烁速度">
+              <option value="150">极快 150ms</option>
+              <option value="250">快 250ms</option>
+              <option value="350" selected>标准 350ms</option>
+              <option value="600">慢 600ms</option>
+              <option value="1000">极慢 1000ms</option>
+            </select>
+          </div>
+        </div>
+        <button id="compare-button" data-action="compare" title="左右对比 [V]">对比</button>
+      </div>
+
+      <span class="tool-spacer"></span>
+
+      <div class="tool-group">
+        <button id="delete-button" class="danger" data-action="delete" title="移到 deleted_pairs [Delete]">删除</button>
+        <div class="tool-popover-anchor more-anchor">
+          <button id="more-button" class="tool-trigger" type="button" title="更多操作" aria-haspopup="menu" aria-expanded="false">更多</button>
+          <div id="more-popover" class="tool-popover more-popover" hidden role="menu">
+            <button id="undo-button" data-action="undo" role="menuitem" title="撤销当前图片最近一次 Mask 修改；没有 Mask 记录时撤销删除；U 直接撤销删除">撤销</button>
+            <button id="reset-button" data-action="reset" role="menuitem" title="重置视图 [R / 0]">重置视图</button>
+            <button id="swap-button" data-action="swap" role="menuitem" title="互换当前同名 A、B 原始文件 [X]">互换 A/B 文件</button>
+            <button id="stats-button" data-action="stats" role="menuitem" title="统计当前 Mask 的标签像素">当前 Mask 统计</button>
+            <span class="menu-separator"></span>
+            <button id="permanent-delete-button" class="menu-danger" data-action="permanent-delete" role="menuitem" title="彻底删除当前组 [Shift+Delete]">彻底删除…</button>
+          </div>
+        </div>
+      </div>
     </nav>
     <div id="status-bar" class="status-bar">正在启动 Electron 版…</div>
     <div id="toast" class="toast" hidden></div>
   </main>
+  <script src="../core/shortcuts.js"></script>
   <script src="../core/annotation-coordinates.js"></script>
   <script src="app.js"></script>
 </body>

@@ -32,8 +32,16 @@
     };
   }
 
-  if (root) root.annotationCoordinates = { canvasPointToImage, panForZoomAtPoint };
+  function canvasBackingSize(width, height, ratio = 1) {
+    const scale = Number(ratio) > 0 ? Number(ratio) : 1;
+    return {
+      width: Math.max(1, Math.round(Number(width) * scale)),
+      height: Math.max(1, Math.round(Number(height) * scale)),
+    };
+  }
+
+  if (root) root.annotationCoordinates = { canvasBackingSize, canvasPointToImage, panForZoomAtPoint };
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { canvasPointToImage, panForZoomAtPoint };
+    module.exports = { canvasBackingSize, canvasPointToImage, panForZoomAtPoint };
   }
 }(typeof window !== 'undefined' ? window : null));
