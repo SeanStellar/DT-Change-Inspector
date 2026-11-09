@@ -137,12 +137,16 @@ async function resolveMaskTarget({ maskPath, maskDir, pairName }) {
   };
 }
 
-async function uniqueDestination(targetPath) {
-  if (!(await pathExists(targetPath))) return targetPath;
+async function uniqueDestination(targetPath, reserved) {
+  const available = async (candidate) => {
+    if (reserved && reserved.has(path.resolve(candidate).toLowerCase())) return false;
+    return !(await pathExists(candidate));
+  };
+  if (await available(targetPath)) return targetPath;
   const parsed = path.parse(targetPath);
   for (let index = 1; index < 10000; index += 1) {
     const candidate = path.join(parsed.dir, `${parsed.name}_${index}${parsed.ext}`);
-    if (!(await pathExists(candidate))) return candidate;
+    if (await available(candidate)) return candidate;
   }
   throw new Error('无法创建唯一删除目标路径');
 }

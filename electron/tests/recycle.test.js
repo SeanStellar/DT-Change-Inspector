@@ -10,6 +10,7 @@ const {
   appendDeletedEntry,
   datasetRootFor,
   deletedRootFor,
+  planDeletedMoves,
   readDeletedEntries,
   validateDeletedEntry,
   writeDeletedEntries,
@@ -79,4 +80,51 @@ test('validates manifest entries against the current workspace', async (context)
     ...valid,
     moves: [[path.join(root, 'outside', 'tile.png'), path.join(deletedRoot, 'A', 'tile.png')]],
   }, { root: deletedRoot, beforeDir, afterDir, maskDir }), false);
+});
+
+test('plans one move when A and B point to the same file', async (context) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'dual-temporal-recycle-same-'));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const pairDir = path.join(root, '09-00-36-0');
+  await fs.mkdir(pairDir, { recursive: true });
+  const file = path.join(pairDir, '09-00-36-0_0.00s.jpg');
+  await fs.writeFile(file, 'x');
+  const deletedRoot = path.join(root, 'deleted_pairs');
+
+  const moves = await planDeletedMoves({
+    pair: { beforePath: file, afterPath: file, maskPath: null },
+    beforeDir: pairDir,
+    afterDir: pairDir,
+    maskDir: '',
+    deletedRoot,
+  });
+
+  assert.deepEqual(moves, [[file, path.join(deletedRoot, '09-00-36-0', '09-00-36-0_0.00s.jpg')]]);
+});
+
+test('keeps A/B recycle destinations distinct when folder and file names collide', async (context) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'dual-temporal-recycle-collision-'));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const beforeDir = path.join(root, 'A', 'tile-1');
+  const afterDir = path.join(root, 'B', 'tile-1');
+  await fs.mkdir(beforeDir, { recursive: true });
+  await fs.mkdir(afterDir, { recursive: true });
+  const beforeFile = path.join(beforeDir, 'tile.png');
+  const afterFile = path.join(afterDir, 'tile.png');
+  await fs.writeFile(beforeFile, 'a');
+  await fs.writeFile(afterFile, 'b');
+  const deletedRoot = path.join(root, 'deleted_pairs');
+
+  const moves = await planDeletedMoves({
+    pair: { beforePath: beforeFile, afterPath: afterFile, maskPath: null },
+    beforeDir,
+    afterDir,
+    maskDir: '',
+    deletedRoot,
+  });
+
+  assert.equal(moves.length, 2);
+  assert.notEqual(moves[0][1], moves[1][1]);
+  assert.equal(path.basename(moves[0][1]), 'tile.png');
+  assert.equal(path.basename(moves[1][1]), 'tile_1.png');
 });

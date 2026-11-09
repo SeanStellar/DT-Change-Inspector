@@ -29,7 +29,6 @@ const {
   resolveMaskTarget,
   scanPairs,
   swapPairFiles,
-  uniqueDestination,
 } = require('./core/pairs');
 const {
   clearMaskCache,
@@ -44,6 +43,7 @@ const {
 const {
   appendDeletedEntry,
   deletedRootFor,
+  planDeletedMoves,
   readDeletedEntries,
   validateDeletedEntry,
   writeDeletedEntries,
@@ -383,16 +383,7 @@ async function removeFileWithRetry(filePath, attempts = 8, delayMs = 40) {
 
 async function deletePairToRecycle({ pair, beforeDir, afterDir, maskDir }) {
   const deletedRoot = deletedRootFor({ beforeDir, afterDir, maskDir });
-  const moves = [
-    [pair.beforePath, await uniqueDestination(path.join(deletedRoot, path.basename(beforeDir), path.basename(pair.beforePath)))],
-    [pair.afterPath, await uniqueDestination(path.join(deletedRoot, path.basename(afterDir), path.basename(pair.afterPath)))],
-  ];
-  if (pair.maskPath && await pathExists(pair.maskPath)) {
-    moves.push([
-      pair.maskPath,
-      await uniqueDestination(path.join(deletedRoot, path.basename(maskDir || 'mask'), path.basename(pair.maskPath))),
-    ]);
-  }
+  const moves = await planDeletedMoves({ pair, beforeDir, afterDir, maskDir, deletedRoot });
   const completed = [];
   try {
     for (const [source, destination] of moves) {
