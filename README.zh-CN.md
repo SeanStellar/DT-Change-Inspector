@@ -4,7 +4,7 @@
 
 **一款用于双时相遥感影像变化检查的桌面工具 —— 闪烁对比、多颜色 Mask 标注、离线 AI 辅助圈选。**
 
-[![Version](https://img.shields.io/badge/version-3.6.5-blue)](../../releases)
+[![Version](https://img.shields.io/badge/version-3.6.7-blue)](../../releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-lightgrey)](../../releases)
 [![Built with](https://img.shields.io/badge/Electron-43%20%2B%20MobileSAM%20ONNX-9cf)](https://github.com/ChaoningZhang/MobileSAM)
@@ -41,6 +41,20 @@
 - 第一次点击计算图像特征，后续补点明显更快
 - SAM 只负责按点击提示圈轮廓，是否属于真实变化仍由人工判断
 
+**YOLO 标注（Detect / Segment）**
+- 标注格式可在 Mask 分割、YOLO 框、YOLO 多边形、Mask+YOLO 叠加之间切换，`Q` / `E` / `W` / `F` / `S` / `Ctrl+Z` 在各模式下操作一致
+- 标签以归一化 `.txt` 写入 `labels/`，文件名与 A/B 图片主干一致；框可绘制、选中、平移、缩放和改类别，多边形沿用现有多边形绘制流程
+- `F`（MobileSAM）可直接产出 YOLO：Detect 模式取最小外接矩形，Segment 模式取 Douglas-Peucker 抽稀后的轮廓
+- `classes.txt` 由标签调色板自动生成，默认使用紧凑的 `0, 1, 2 …` 类别编号，也可直接使用标签原始 ID
+- “更多”菜单提供 **Mask → YOLO**、**YOLO → Mask** 全量批量转换
+
+**标注质检（QA）**
+- 质检面板可检查当前图片或扫描全量数据，按级别列出问题，并导出 CSV / JSON
+- 格式与几何规则：标签行语法损坏、类别编号越界、坐标超出 `[0, 1]`、过小的框与多边形、多边形自交、同类别重复框、缺少标签文件、Mask 调色板外杂色、A/B 尺寸不一致
+- 跨模态检查：Mask 有标注区域但无对应 YOLO 框、Mask 与 YOLO 贴合度偏低、YOLO 目标缺少对应 Mask
+- 可选的双时相变化检查（灵敏度可调）：标了但 A/B 几乎没有差异的区域（疑似误标），以及变化明显却未标注的区域（疑似漏标）
+- 一键修复处理机械性问题 —— 裁剪越界坐标、移除碎片与重复标注、补建缺失的标签文件；忽略的问题记录在 `qa_report.json`
+
 **安全的数据工作流**
 - `Delete` 将当前 A/B/Mask 图片组移入 `deleted_pairs/` 回收目录；`U` 可撤销删除，应用重启后仍可恢复
 - `Ctrl+Z` 撤销当前图片在当前会话内最近一次 Mask 修改；没有 Mask 记录时回退为撤销删除
@@ -69,7 +83,10 @@ dataset/
 ├─ A/                 # 第一时相图片
 ├─ B/                 # 第二时相图片（与 A/ 同名配对）
 ├─ Mask/              # 输出 Mask（与 A/B 同主干，无损 PNG）
+├─ labels/            # YOLO 标签（与 A/B 同主干，.txt）
+├─ classes.txt        # YOLO 类别名称，由标签调色板生成
 ├─ review_state.json  # 已检查/无变化状态（可选，自动生成）
+├─ qa_report.json     # 质检忽略列表与最近一次扫描摘要（可选，自动生成）
 └─ deleted_pairs/     # 回收目录与 manifest.json（删除后生成）
 ```
 
@@ -139,6 +156,7 @@ pnpm build        # 构建 Windows NSIS 安装包 -> release/
 | `C` | 标签管理器 |
 | `Q` | 彩色多边形标注 |
 | `E` | 删除标注（点击同色连通区域；`Shift`+点击绘制删除多边形） |
+| `W` | 替换已有标注的颜色 / 类别 |
 | `F` | AI 圈选（MobileSAM） |
 | `Delete` | 移动到 deleted_pairs |
 | `Shift+Delete` | 彻底删除（二次确认） |
@@ -158,10 +176,11 @@ pnpm build        # 构建 Windows NSIS 安装包 -> release/
 ```
 ├─ electron/              # Electron 应用
 │  ├─ main.js             # 主进程：窗口、托盘、对话框、Mask 读写
-│  ├─ core/               # pairs / labels / shortcuts / mask-service / review / logger / window-state
+│  ├─ core/               # pairs / labels / shortcuts / mask-service / yolo-format / yolo-service / qa-engine / review / logger / window-state
 │  ├─ models/             # MobileSAM ONNX 权重与许可（已入库）
 │  └─ tests/              # node --test 单元测试
 ├─ .github/workflows/     # CI：单元测试 + Electron 自检
+├─ docs/                  # 截图与较大功能的设计文档
 ├─ scripts/convert-masks.js # Mask 调色板审计 / 旧格式批量转换
 ├─ pair_change_viewer.py  # 遗留 tkinter 版本（v2.x），保留备查
 ├─ mask_core.py           # Python 侧共享 Mask 逻辑（pytest）

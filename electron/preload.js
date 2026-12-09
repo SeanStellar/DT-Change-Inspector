@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('desktopAPI', {
   getPathForFile: (file) => webUtils.getPathForFile(file),
   webUtilsAvailable: () => typeof webUtils?.getPathForFile === 'function',
   suggestMaskDir: (value) => ipcRenderer.invoke('paths:suggest-mask-dir', value),
+  suggestLabelDir: (value) => ipcRenderer.invoke('paths:suggest-label-dir', value),
   detectDataset: (value) => ipcRenderer.invoke('paths:detect-dataset', value),
   logRenderer: (level, message, details) => ipcRenderer.send('log:renderer', { level, message, details }),
   loadSettings: () => ipcRenderer.invoke('settings:load'),
@@ -36,4 +37,22 @@ contextBridge.exposeInMainWorld('desktopAPI', {
   swapPairFiles: (pair) => ipcRenderer.invoke('pair:swap-files', pair),
   showApp: () => ipcRenderer.invoke('app:show'),
   appVersion: () => ipcRenderer.invoke('app:version'),
+  loadPairYolo: (value) => ipcRenderer.invoke('yolo:load', value),
+  savePairYolo: (value) => ipcRenderer.invoke('yolo:save', value),
+  undoPairYolo: (value) => ipcRenderer.invoke('yolo:undo', value),
+  samToYolo: (value) => ipcRenderer.invoke('yolo:sam-to-yolo', value),
+  convertMaskToYolo: (value) => ipcRenderer.invoke('yolo:convert-from-mask', value),
+  convertYoloToMask: (value) => ipcRenderer.invoke('yolo:convert-to-mask', value),
+  loadQaState: () => ipcRenderer.invoke('qa:load-state'),
+  ignoreQaIssue: (value) => ipcRenderer.invoke('qa:ignore-issue', value),
+  inspectPairQa: (value) => ipcRenderer.invoke('qa:inspect-pair', value),
+  scanDatasetQa: (value) => ipcRenderer.invoke('qa:scan-dataset', value),
+  cancelQaScan: () => ipcRenderer.invoke('qa:cancel-scan'),
+  applyQaFix: (value) => ipcRenderer.invoke('qa:apply-fix', value),
+  exportQaReport: (value) => ipcRenderer.invoke('qa:export-report', value),
+  onQaProgress: (callback) => {
+    const handler = (_event, progress) => callback(progress);
+    ipcRenderer.on('qa:scan-progress', handler);
+    return () => ipcRenderer.removeListener('qa:scan-progress', handler);
+  },
 });

@@ -29,10 +29,29 @@ async function imageFiles(directory) {
   }
 }
 
-async function scanPairs(beforeDir, afterDir, maskDir) {
-  const [beforeFiles, afterFiles, maskFiles] = await Promise.all([
-    imageFiles(beforeDir), imageFiles(afterDir), imageFiles(maskDir),
+async function labelFiles(directory) {
+  if (!directory) return [];
+  try {
+    const entries = await fs.readdir(directory, { withFileTypes: true });
+    return entries
+      .filter((entry) => entry.isFile()
+        && path.extname(entry.name).toLowerCase() === '.txt'
+        && entry.name.toLowerCase() !== 'classes.txt')
+      .map((entry) => path.join(directory, entry.name));
+  } catch {
+    return [];
+  }
+}
+
+async function scanPairs(beforeDir, afterDir, maskDir, labelDir = '') {
+  const [beforeFiles, afterFiles, maskFiles, yoloFiles] = await Promise.all([
+    imageFiles(beforeDir), imageFiles(afterDir), imageFiles(maskDir), labelFiles(labelDir),
   ]);
+  const yoloByStem = new Map();
+  for (const file of yoloFiles) {
+    const stem = path.parse(file).name.toLowerCase();
+    if (!yoloByStem.has(stem)) yoloByStem.set(stem, file);
+  }
   const beforeByName = new Map();
   for (const file of beforeFiles) {
     const name = path.basename(file);
@@ -69,12 +88,16 @@ async function scanPairs(beforeDir, afterDir, maskDir) {
     for (const alias of aliases) candidates.push(...(maskByStem.get(alias) || []));
     const unique = [...new Set(candidates)];
     const maskPath = unique.sort((left, right) => Number(isLosslessMaskPath(right)) - Number(isLosslessMaskPath(left)))[0] || null;
-    pairs.push({
+    const pairEntry = {
       name: after.name,
       beforePath: before.path,
       afterPath: after.path,
       maskPath,
-    });
+    };
+    if (labelDir) {
+      pairEntry.labelPath = yoloByStem.get(stem) || labelPathForPair(labelDir, after.name);
+    }
+    pairs.push(pairEntry);
   }
 
   const onlyBefore = [...beforeByName.entries()]
@@ -85,18 +108,21 @@ async function scanPairs(beforeDir, afterDir, maskDir) {
     .filter((item) => !beforeByName.has(item.name.toLowerCase()))
     .map((item) => item.name);
 
+  const summary = {
+    beforeCount: beforeFiles.length,
+    afterCount: afterFiles.length,
+    maskCount: maskFiles.length,
+    pairedCount: pairs.length,
+    onlyBeforeCount: onlyBefore.length,
+    onlyAfterCount: onlyAfter.length,
+    onlyBeforeSample: onlyBefore.slice(0, 20),
+    onlyAfterSample: onlyAfter.slice(0, 20),
+  };
+  if (labelDir) summary.labelCount = yoloFiles.length;
+
   return {
     pairs,
-    summary: {
-      beforeCount: beforeFiles.length,
-      afterCount: afterFiles.length,
-      maskCount: maskFiles.length,
-      pairedCount: pairs.length,
-      onlyBeforeCount: onlyBefore.length,
-      onlyAfterCount: onlyAfter.length,
-      onlyBeforeSample: onlyBefore.slice(0, 20),
-      onlyAfterSample: onlyAfter.slice(0, 20),
-    },
+    summary,
   };
 }
 
@@ -117,6 +143,11 @@ async function pathExists(filePath) {
 function maskPathForPair(maskDir, pairName) {
   if (!maskDir) throw new Error('Mask 保存目录不能为空');
   return path.join(maskDir, `${path.parse(path.basename(pairName)).name}.png`);
+}
+
+function labelPathForPair(labelDir, pairName) {
+  if (!labelDir) throw new Error('YOLO 标签保存目录不能为空');
+  return path.join(labelDir, `${path.parse(path.basename(pairName)).name}.txt`);
 }
 
 async function resolveMaskTarget({ maskPath, maskDir, pairName }) {
@@ -245,6 +276,7 @@ module.exports = {
   findPairs,
   imageFiles,
   isLosslessMaskPath,
+  labelPathForPair,
   losslessMaskPath,
   maskPathForPair,
   pathExists,

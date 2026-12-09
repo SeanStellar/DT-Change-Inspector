@@ -4,7 +4,7 @@
 
 **A desktop tool for bi-temporal remote-sensing image change inspection — flicker comparison, 256-color mask annotation, and offline AI-assisted selection.**
 
-[![Version](https://img.shields.io/badge/version-3.6.5-blue)](../../releases)
+[![Version](https://img.shields.io/badge/version-3.6.7-blue)](../../releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-lightgrey)](../../releases)
 [![Built with](https://img.shields.io/badge/Electron-43%20%2B%20MobileSAM%20ONNX-9cf)](https://github.com/ChaoningZhang/MobileSAM)
@@ -41,6 +41,20 @@ Everything runs **fully offline** — images never leave the machine.
 - The first click computes the image embedding; follow-up point refinements are much faster
 - SAM outlines what the clicks suggest — whether it is a *real* temporal change stays a human decision
 
+**YOLO annotation (Detect / Segment)**
+- Switch the annotation target between Mask segmentation, YOLO box, YOLO polygon and Mask+YOLO overlay — `Q` / `E` / `W` / `F` / `S` / `Ctrl+Z` keep working the same way in every mode
+- Labels are written as normalized `.txt` files under `labels/`, using the same stem as the A/B pair; boxes can be drawn, selected, moved, resized and re-classed, and polygons reuse the polygon drawing flow
+- `F` (MobileSAM) can write YOLO directly: the minimal bounding box in Detect mode, a Douglas-Peucker simplified contour in Segment mode
+- `classes.txt` is generated from the label palette — compact `0, 1, 2 …` class IDs by default, or the raw label IDs
+- **Mask → YOLO** and **YOLO → Mask** batch conversion for the whole dataset from the More menu
+
+**Annotation QA**
+- The QA panel checks the current image or scans the whole dataset, lists issues by severity, and exports them as CSV or JSON
+- Format and geometry rules: malformed label lines, class IDs out of range, coordinates outside `[0, 1]`, tiny boxes and polygons, self-intersecting polygons, duplicate same-class boxes, missing label files, off-palette mask pixels, A/B size mismatch
+- Cross-modal checks: Mask regions with no matching YOLO box, low Mask/YOLO IoU, and YOLO targets with no Mask coverage
+- Optional bi-temporal change check with adjustable sensitivity flags annotated regions where A and B barely differ (suspected false positives) and clearly changed regions that carry no annotation (suspected misses)
+- One-click fix handles the mechanical issues — clamp out-of-bounds coordinates, drop fragments and duplicates, create the missing label file; ignored issues are remembered in `qa_report.json`
+
 **Safe data workflow**
 - `Delete` moves the current A/B/Mask group into `deleted_pairs/` (recycle bin); `U` restores it, including after an application restart
 - `Ctrl+Z` undoes the latest mask edit on the current image within the current session; when no mask edit is available it falls back to restoring the last deleted group
@@ -69,7 +83,10 @@ dataset/
 ├─ A/                 # phase-1 images
 ├─ B/                 # phase-2 images (same filenames as A/)
 ├─ Mask/              # output masks (same stem as A/B, lossless PNG)
+├─ labels/            # YOLO labels (same stem as A/B, .txt)
+├─ classes.txt        # YOLO class names, generated from the label palette
 ├─ review_state.json  # reviewed/unchanged state (optional, generated)
+├─ qa_report.json     # QA ignore list + last scan summary (optional, generated)
 └─ deleted_pairs/     # recycle folder + manifest.json (generated)
 ```
 
@@ -139,6 +156,7 @@ pnpm build        # Windows NSIS installer -> release/
 | `C` | Label manager |
 | `Q` | Polygon annotation |
 | `E` | Delete annotation (click a connected region; `Shift`+click erases with a polygon) |
+| `W` | Replace the color / class of an existing annotation |
 | `F` | AI selection (MobileSAM) |
 | `Delete` | Move group to `deleted_pairs/` |
 | `Shift+Delete` | Delete permanently (confirmed) |
@@ -158,10 +176,11 @@ Per-label hotkeys are recorded in the label manager (`C`) and work *during* poly
 ```
 ├─ electron/              # Electron app
 │  ├─ main.js             # main process: windows, tray, dialogs, mask IO
-│  ├─ core/               # pairs, labels, shortcuts, mask-service, review, logger, window state
+│  ├─ core/               # pairs, labels, shortcuts, mask-service, yolo-format, yolo-service, qa-engine, review, logger, window state
 │  ├─ models/             # MobileSAM ONNX weights + license (committed)
 │  └─ tests/              # node --test unit tests
 ├─ .github/workflows/     # CI: unit tests + Electron self test
+├─ docs/                  # screenshots + design notes for larger features
 ├─ scripts/convert-masks.js # batch palette audit / legacy mask conversion
 ├─ pair_change_viewer.py  # legacy tkinter version (v2.x), kept for reference
 ├─ mask_core.py           # shared mask logic for the Python side (pytest)

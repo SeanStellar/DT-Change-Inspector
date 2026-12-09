@@ -42,6 +42,7 @@ const {
 } = require('./core/mask-service');
 const {
   appendDeletedEntry,
+  datasetRootFor,
   deletedRootFor,
   planDeletedMoves,
   readDeletedEntries,
@@ -53,6 +54,19 @@ const { countMaskColors } = require('./core/mask-stats');
 const { SamService } = require('./core/sam-service');
 const { normalizeBlinkInterval, normalizeRecentDatasets } = require('./core/settings');
 const { loadWindowState, saveWindowState } = require('./core/window-state');
+const { buildClassMapping } = require('./core/yolo-format');
+const {
+  binaryMaskToYoloItems,
+  clearYoloHistory,
+  ensureClassesFile,
+  loadPairYolo,
+  maskFileToYolo,
+  savePairYolo,
+  undoPairYolo,
+  yoloFileToMask,
+} = require('./core/yolo-service');
+const { applyQaFix, inspectPair, scanDataset } = require('./core/qa-engine');
+const { issueFingerprint, loadQaState, saveQaState } = require('./core/qa-store');
 
 if (process.env.ELECTRON_USER_DATA_DIR) {
   app.setPath('userData', path.resolve(process.env.ELECTRON_USER_DATA_DIR));
@@ -89,7 +103,8 @@ let workspaceKey = '';
 let logger = null;
 let windowStateTimer = null;
 let trayHintShown = false;
-let activeWorkspace = { beforeDir: '', afterDir: '', maskDir: '' };
+let qaScanAbortController = null;
+let activeWorkspace = { beforeDir: '', afterDir: '', maskDir: '', labelDir: '' };
 
 function samModelPaths() {
   const directory = app.isPackaged
@@ -144,11 +159,14 @@ function sameDirectory(left, right) {
 }
 
 function setActiveWorkspace(value = {}) {
-  activeWorkspace = {
-    beforeDir: typeof value.beforeDir === 'string' ? value.beforeDir : '',
-    afterDir: typeof value.afterDir === 'string' ? value.afterDir : '',
-    maskDir: typeof value.maskDir === 'string' ? value.maskDir : '',
-  };
+  const beforeDir = typeof value.beforeDir === 'string' ? value.beforeDir : '';
+  const afterDir = typeof value.afterDir === 'string' ? value.afterDir : '';
+  const maskDir = typeof value.maskDir === 'string' ? value.maskDir : '';
+  let labelDir = typeof value.labelDir === 'string' ? value.labelDir : '';
+  if (!labelDir && beforeDir && afterDir) {
+    labelDir = path.join(datasetRootFor({ beforeDir, afterDir, maskDir }), 'labels');
+  }
+  activeWorkspace = { beforeDir, afterDir, maskDir, labelDir };
 }
 
 function assertWorkspace(value = {}) {
@@ -156,6 +174,13 @@ function assertWorkspace(value = {}) {
   if (value.beforeDir && !sameDirectory(value.beforeDir, activeWorkspace.beforeDir)) throw new Error('目录不属于当前数据集');
   if (value.afterDir && !sameDirectory(value.afterDir, activeWorkspace.afterDir)) throw new Error('目录不属于当前数据集');
   if (value.maskDir && !sameDirectory(value.maskDir, activeWorkspace.maskDir)) throw new Error('Mask 目录不属于当前数据集');
+  if (value.labelDir && !sameDirectory(value.labelDir, activeWorkspace.labelDir)) throw new Error('YOLO 标签目录不属于当前数据集');
+}
+
+function assertLabelAccess(labelPath) {
+  if (!labelPath || !activeWorkspace.labelDir || !isInside(activeWorkspace.labelDir, labelPath)) {
+    throw new Error('YOLO 标签路径不属于当前数据集');
+  }
 }
 
 function assertPairAccess(pair) {
@@ -263,6 +288,9 @@ async function loadSettings() {
     beforeDir: typeof value?.before_dir === 'string' ? value.before_dir : (value?.beforeDir || ''),
     afterDir: typeof value?.after_dir === 'string' ? value.after_dir : (value?.afterDir || ''),
     maskDir: typeof value?.mask_dir === 'string' ? value.mask_dir : (value?.maskDir || ''),
+    labelDir: typeof value?.labelDir === 'string' ? value.labelDir : '',
+    annotationMode: ['mask', 'yolo-bbox', 'yolo-seg', 'overlay'].includes(value?.annotationMode) ? value.annotationMode : 'mask',
+    yoloMappingMode: value?.yoloMappingMode === 'direct' ? 'direct' : 'compact',
     maskOpacity: Number.isFinite(maskOpacity) ? Math.min(100, Math.max(0, Math.round(maskOpacity))) : 46,
     blinkIntervalMs: normalizeBlinkInterval(value?.blinkIntervalMs),
     recentDatasets: normalizeRecentDatasets(value?.recentDatasets),
@@ -275,6 +303,9 @@ async function saveSettings(value) {
     beforeDir: String(value?.beforeDir || ''),
     afterDir: String(value?.afterDir || ''),
     maskDir: String(value?.maskDir || ''),
+    labelDir: String(value?.labelDir || ''),
+    annotationMode: ['mask', 'yolo-bbox', 'yolo-seg', 'overlay'].includes(value?.annotationMode) ? value.annotationMode : 'mask',
+    yoloMappingMode: value?.yoloMappingMode === 'direct' ? 'direct' : 'compact',
     maskOpacity: Number.isFinite(maskOpacity) ? Math.min(100, Math.max(0, Math.round(maskOpacity))) : 46,
     blinkIntervalMs: normalizeBlinkInterval(value?.blinkIntervalMs),
     recentDatasets: normalizeRecentDatasets(value?.recentDatasets),
@@ -332,6 +363,18 @@ async function suggestMaskDir({ beforeDir, afterDir } = {}) {
   return '';
 }
 
+async function suggestLabelDir({ beforeDir, afterDir } = {}) {
+  const names = ['labels', 'Labels', 'YOLO', 'yolo'];
+  for (const base of [beforeDir, afterDir].filter(Boolean)) {
+    const parent = path.dirname(base);
+    for (const name of names) {
+      const candidate = path.join(parent, name);
+      if (await isDirectory(candidate)) return candidate;
+    }
+  }
+  return '';
+}
+
 async function detectDataset(rootPath) {
   if (!rootPath) return null;
   const root = path.resolve(rootPath);
@@ -346,7 +389,14 @@ async function detectDataset(rootPath) {
         break;
       }
     }
-    return { beforeDir, afterDir, maskDir };
+    let labelDir = '';
+    for (const name of ['labels', 'Labels', 'YOLO', 'yolo']) {
+      if (await isDirectory(path.join(root, name))) {
+        labelDir = path.join(root, name);
+        break;
+      }
+    }
+    return { beforeDir, afterDir, maskDir, labelDir };
   }
   return null;
 }
@@ -613,6 +663,7 @@ function registerIpc() {
   ipcMain.handle('settings:load', loadSettings);
   ipcMain.handle('settings:save', (_event, value) => saveSettings(value));
   ipcMain.handle('paths:suggest-mask-dir', (_event, value) => suggestMaskDir(value));
+  ipcMain.handle('paths:suggest-label-dir', (_event, value) => suggestLabelDir(value));
   ipcMain.handle('paths:detect-dataset', (_event, value) => detectDataset(value));
   ipcMain.on('log:renderer', (_event, value) => {
     const level = ['info', 'warn', 'error'].includes(value?.level) ? value.level : 'error';
@@ -666,21 +717,24 @@ function registerIpc() {
   });
   ipcMain.handle('pairs:load', async (_event, value) => {
     setActiveWorkspace(value);
-    const key = [value.beforeDir, value.afterDir, value.maskDir].join('|');
+    const key = [value.beforeDir, value.afterDir, value.maskDir, activeWorkspace.labelDir].join('|');
     if (key !== workspaceKey) {
       workspaceKey = key;
       await getMaskHistory().clear();
       clearMaskCache();
+      clearYoloHistory();
     }
-    const result = await scanPairs(value.beforeDir, value.afterDir, value.maskDir);
+    const result = await scanPairs(value.beforeDir, value.afterDir, value.maskDir, activeWorkspace.labelDir);
     getLogger().info('pairs-loaded', {
       beforeDir: value.beforeDir,
       afterDir: value.afterDir,
       maskDir: value.maskDir,
+      labelDir: activeWorkspace.labelDir,
       ...result.summary,
     });
     return {
       summary: result.summary,
+      labelDir: activeWorkspace.labelDir,
       pairs: await Promise.all(result.pairs.map(serializePair)),
     };
   });
@@ -826,6 +880,210 @@ function registerIpc() {
   });
   ipcMain.handle('app:show', () => showWindow());
   ipcMain.handle('app:version', () => app.getVersion());
+
+  // --- YOLO 标注与转换 IPC ---
+  ipcMain.handle('yolo:load', async (_event, value) => {
+    assertLabelAccess(value?.labelPath);
+    const labelsDoc = await loadLabels();
+    const mapping = buildClassMapping(labelsDoc.labels, value?.mappingMode || 'compact');
+    const data = await loadPairYolo(value.labelPath);
+    return {
+      ...data,
+      classes: mapping.classes,
+      labelToClass: Object.fromEntries(mapping.labelToClass),
+      classToLabel: Object.fromEntries(mapping.classToLabel),
+    };
+  });
+
+  ipcMain.handle('yolo:save', async (_event, value) => {
+    assertLabelAccess(value?.labelPath);
+    const saved = await savePairYolo(value.labelPath, value.items || []);
+    const labelsDoc = await loadLabels();
+    const root = datasetRootFor(activeWorkspace);
+    await ensureClassesFile(root, labelsDoc.labels, value?.mappingMode || 'compact');
+    return saved;
+  });
+
+  ipcMain.handle('yolo:undo', async (_event, value) => {
+    assertLabelAccess(value?.labelPath);
+    return undoPairYolo(value.labelPath);
+  });
+
+  ipcMain.handle('yolo:sam-to-yolo', async (_event, value) => {
+    assertLabelAccess(value?.labelPath);
+    const { mask, maskSize, labelId, yoloMode, labelPath, mappingMode = 'compact' } = value;
+    const labelsDoc = await loadLabels();
+    const mapping = buildClassMapping(labelsDoc.labels, mappingMode);
+    const classId = mapping.labelToClass.get(Number(labelId)) ?? 0;
+    const binary = new Uint8Array(mask);
+    const newItems = binaryMaskToYoloItems(binary, maskSize.width, maskSize.height, classId, {
+      mode: yoloMode === 'polygon' ? 'polygon' : 'bbox',
+      minArea: 12,
+      epsilon: 0.002,
+    });
+    const existing = await loadPairYolo(labelPath);
+    const merged = [...existing.items, ...newItems];
+    const saved = await savePairYolo(labelPath, merged);
+    await ensureClassesFile(datasetRootFor(activeWorkspace), labelsDoc.labels, mappingMode);
+    return { ...saved, added: newItems.length, items: merged };
+  });
+
+  ipcMain.handle('yolo:convert-from-mask', async (_event, value) => {
+    const labelsDoc = await loadLabels();
+    const mappingMode = value?.mappingMode || 'compact';
+    const mode = value?.yoloMode === 'polygon' ? 'polygon' : 'bbox';
+    const targets = Array.isArray(value?.pairs) ? value.pairs : [];
+    let converted = 0;
+    for (const pair of targets) {
+      if (!pair?.maskPath || !pair?.labelPath) continue;
+      assertLabelAccess(pair.labelPath);
+      if (await pathExists(pair.maskPath)) {
+        await maskFileToYolo(pair.maskPath, pair.labelPath, labelsDoc.labels, { mode, mappingMode });
+        converted += 1;
+      }
+    }
+    await ensureClassesFile(datasetRootFor(activeWorkspace), labelsDoc.labels, mappingMode);
+    return { converted };
+  });
+
+  ipcMain.handle('yolo:convert-to-mask', async (_event, value) => {
+    assertMaskAccess(value);
+    const labelsDoc = await loadLabels();
+    const mappingMode = value?.mappingMode || 'compact';
+    const targets = Array.isArray(value?.pairs) ? value.pairs : [];
+    let converted = 0;
+    for (const pair of targets) {
+      if (!pair?.labelPath || !pair?.targetMaskPath) continue;
+      assertLabelAccess(pair.labelPath);
+      if (await pathExists(pair.labelPath)) {
+        const meta = await sharp(pair.beforePath).metadata();
+        await yoloFileToMask(
+          pair.labelPath,
+          pair.targetMaskPath,
+          { width: meta.width, height: meta.height },
+          labelsDoc.labels,
+          mappingMode,
+        );
+        invalidateMaskCache(pair.targetMaskPath);
+        converted += 1;
+      }
+    }
+    return { converted };
+  });
+
+  // --- 质检 QA IPC ---
+  ipcMain.handle('qa:load-state', () => {
+    assertWorkspace(activeWorkspace);
+    return loadQaState(activeWorkspace);
+  });
+
+  ipcMain.handle('qa:ignore-issue', async (_event, value) => {
+    assertWorkspace(activeWorkspace);
+    const state = await loadQaState(activeWorkspace);
+    const fp = issueFingerprint(value.issue);
+    state.ignored.push(fp);
+    return saveQaState(activeWorkspace, state);
+  });
+
+  ipcMain.handle('qa:inspect-pair', async (_event, value) => {
+    assertWorkspace(activeWorkspace);
+    const labelsDoc = await loadLabels();
+    const qaState = await loadQaState(activeWorkspace);
+    const ignoredSet = new Set(qaState.ignored);
+    const res = await inspectPair(value.pair, {
+      labels: labelsDoc.labels,
+      options: value.options,
+      reviewStatus: value.reviewStatus,
+      requireYoloFile: Boolean(value.requireYoloFile),
+    });
+    res.issues = res.issues.filter((iss) => !ignoredSet.has(issueFingerprint(iss)));
+    res.issueCount = res.issues.length;
+    res.errorCount = res.issues.filter((i) => i.severity === 'error').length;
+    res.warningCount = res.issues.filter((i) => i.severity === 'warning').length;
+    return res;
+  });
+
+  ipcMain.handle('qa:scan-dataset', async (_event, value) => {
+    assertWorkspace(activeWorkspace);
+    if (qaScanAbortController) qaScanAbortController.abort();
+    qaScanAbortController = new AbortController();
+    const labelsDoc = await loadLabels();
+    const qaState = await loadQaState(activeWorkspace);
+    const ignoredSet = new Set(qaState.ignored);
+    const review = await loadReviewEntries(activeWorkspace);
+    const pairs = Array.isArray(value?.pairs) ? value.pairs : [];
+
+    const report = await scanDataset(
+      pairs,
+      {
+        labels: labelsDoc.labels,
+        options: value?.options,
+        reviewEntries: review.entries,
+        requireYoloFile: Boolean(value?.requireYoloFile),
+      },
+      (progress) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('qa:scan-progress', progress);
+        }
+      },
+      qaScanAbortController.signal,
+    );
+
+    // 过滤已忽略告警
+    for (const entry of report.results) {
+      entry.issues = entry.issues.filter((iss) => !ignoredSet.has(issueFingerprint(iss)));
+      entry.issueCount = entry.issues.length;
+      entry.errorCount = entry.issues.filter((i) => i.severity === 'error').length;
+      entry.warningCount = entry.issues.filter((i) => i.severity === 'warning').length;
+    }
+    report.results = report.results.filter((e) => e.issueCount > 0);
+    report.errorTotal = report.results.reduce((s, e) => s + e.errorCount, 0);
+    report.warningTotal = report.results.reduce((s, e) => s + e.warningCount, 0);
+    report.cleanPairs = report.scanned - report.results.length;
+    report.passRate = report.scanned > 0 ? Number(((report.cleanPairs / report.scanned) * 100).toFixed(1)) : 100;
+
+    if (!report.aborted) {
+      await saveQaState(activeWorkspace, {
+        ignored: qaState.ignored,
+        lastScan: {
+          scanned: report.scanned,
+          cleanPairs: report.cleanPairs,
+          passRate: report.passRate,
+          errorTotal: report.errorTotal,
+          warningTotal: report.warningTotal,
+        },
+      });
+    }
+    return report;
+  });
+
+  ipcMain.handle('qa:cancel-scan', () => {
+    if (qaScanAbortController) {
+      qaScanAbortController.abort();
+      qaScanAbortController = null;
+      return true;
+    }
+    return false;
+  });
+
+  ipcMain.handle('qa:apply-fix', async (_event, value) => {
+    assertLabelAccess(value?.pair?.labelPath);
+    return applyQaFix(value.pair, value.issue);
+  });
+
+  ipcMain.handle('qa:export-report', async (_event, value) => {
+    const content = typeof value?.content === 'string' ? value.content : '';
+    if (!content) throw new Error('质检报告内容为空');
+    const ext = value?.format === 'json' ? 'json' : 'csv';
+    const result = await dialog.showSaveDialog(mainWindow, {
+      title: '导出质检报告',
+      defaultPath: value?.defaultName || `qa_report.${ext}`,
+      filters: [{ name: ext.toUpperCase(), extensions: [ext] }],
+    });
+    if (result.canceled || !result.filePath) return null;
+    await fs.writeFile(result.filePath, content, 'utf8');
+    return result.filePath;
+  });
 }
 
 async function registerImageProtocol() {

@@ -46,6 +46,17 @@ const elements = {
   beforePath: document.getElementById('before-path'),
   afterPath: document.getElementById('after-path'),
   maskPath: document.getElementById('mask-path'),
+  labelDirPath: document.getElementById('label-dir-path'),
+  annotationTarget: document.getElementById('annotation-target'),
+  qaPanel: document.getElementById('qa-panel'),
+  qaList: document.getElementById('qa-list'),
+  qaProgress: document.getElementById('qa-progress'),
+  qaSummaryBadge: document.getElementById('qa-summary-badge'),
+  qaFooterInfo: document.getElementById('qa-footer-info'),
+  qaEnableChange: document.getElementById('qa-enable-change'),
+  qaSensitivity: document.getElementById('qa-sensitivity'),
+  qaFilterSeverity: document.getElementById('qa-filter-severity'),
+  qaCancelScan: document.getElementById('qa-cancel-scan'),
   labelId: document.getElementById('label-id'),
   labelName: document.getElementById('label-name'),
   labelColor: document.getElementById('label-color'),
@@ -98,7 +109,7 @@ function toggleToolPopover(item) {
 }
 
 const state = {
-  settings: { beforeDir: '', afterDir: '', maskDir: '' },
+  settings: { beforeDir: '', afterDir: '', maskDir: '', labelDir: '', annotationMode: 'mask', yoloMappingMode: 'compact' },
   pairs: [],
   index: 0,
   mode: 'after',
@@ -108,12 +119,23 @@ const state = {
   blinkIntervalMs: 350,
   showMask: true,
   maskOpacity: 46,
+  annotationTarget: 'mask',
   annotationMode: false,
   annotationAction: 'add',
   eraseStyle: 'single',
   annotationPoints: [],
   annotationCursor: null,
   annotationTransformIndex: null,
+  yoloItems: [],
+  yoloClasses: [],
+  yoloLabelToClass: {},
+  yoloClassToLabel: {},
+  yoloLoadedPath: '',
+  yoloSelectedIndex: -1,
+  yoloDrag: null,
+  qaReport: null,
+  qaHighlightBox: null,
+  qaScanning: false,
   samMask: null,
   samMaskSize: null,
   samScore: 0,
@@ -207,10 +229,11 @@ async function toggleReviewed() {
   const previous = state.reviewEntries;
   const entries = { ...previous };
   const existed = Boolean(entries[pair.name]);
+  const hasAnyAnnotation = Boolean(pair.maskPath) || (isYoloVisible() && state.yoloItems.length > 0);
   if (existed) delete entries[pair.name];
   else {
     entries[pair.name] = {
-      status: pair.maskPath ? 'reviewed' : 'unchanged',
+      status: hasAnyAnnotation ? 'reviewed' : 'unchanged',
       updatedAt: new Date().toISOString(),
     };
   }
@@ -223,7 +246,7 @@ async function toggleReviewed() {
     updateButtons();
     showToast(existed
       ? '已取消检查标记'
-      : (pair.maskPath ? '已标记为已检查' : '已标记为已检查：无变化'));
+      : (hasAnyAnnotation ? '已标记为已检查' : '已标记为已检查：无变化'));
   } catch (error) {
     state.reviewEntries = previous;
     showToast(`检查状态保存失败：${error.message}`, 4800);
@@ -512,7 +535,15 @@ function setButtonState(button, active, tone) {
 
 function updateButtons() {
   setButtonState(buttons.mask, state.showMask, 'blue');
+  setButtonState(buttons.qa, Boolean(elements.qaPanel && !elements.qaPanel.hidden), 'purple');
   setButtonState(buttons.annotate, state.annotationMode && state.annotationAction === 'add', 'green');
+  if (buttons.annotate) {
+    buttons.annotate.textContent = state.annotationTarget === 'yolo-bbox'
+      ? '画 YOLO 框'
+      : (state.annotationTarget === 'yolo-seg'
+        ? '画 YOLO 多边形'
+        : (state.annotationTarget === 'overlay' ? '标注 (叠加)' : '彩色标注'));
+  }
   setButtonState(buttons.erase, state.annotationMode && state.annotationAction === 'erase', 'orange');
   setButtonState(buttons['replace-color'], state.annotationMode && state.annotationAction === 'replace', 'teal');
   setButtonState(buttons.sam, state.annotationMode && state.annotationAction === 'sam', 'green');
@@ -541,6 +572,8 @@ function syncPathInputs() {
   elements.beforePath.value = state.settings.beforeDir || '';
   elements.afterPath.value = state.settings.afterDir || '';
   elements.maskPath.value = state.settings.maskDir || '';
+  if (elements.labelDirPath) elements.labelDirPath.value = state.settings.labelDir || '';
+  if (elements.annotationTarget) elements.annotationTarget.value = state.annotationTarget || 'mask';
   updatePathPresentations();
 }
 
@@ -552,7 +585,7 @@ function updatePathPresentation(input) {
 }
 
 function updatePathPresentations() {
-  for (const input of [elements.beforePath, elements.afterPath, elements.maskPath]) {
+  for (const input of [elements.beforePath, elements.afterPath, elements.maskPath, elements.labelDirPath].filter(Boolean)) {
     updatePathPresentation(input);
   }
 }
@@ -569,6 +602,9 @@ function readPathInputs() {
     beforeDir: elements.beforePath.value.trim(),
     afterDir: elements.afterPath.value.trim(),
     maskDir: elements.maskPath.value.trim(),
+    labelDir: elements.labelDirPath ? elements.labelDirPath.value.trim() : (state.settings.labelDir || ''),
+    annotationMode: state.annotationTarget || 'mask',
+    yoloMappingMode: state.settings.yoloMappingMode || 'compact',
     maskOpacity: state.maskOpacity,
     blinkIntervalMs: state.blinkIntervalMs,
     recentDatasets: state.settings.recentDatasets || [],
@@ -601,6 +637,7 @@ function rememberRecentDataset() {
     beforeDir: state.settings.beforeDir,
     afterDir: state.settings.afterDir,
     maskDir: state.settings.maskDir || '',
+    labelDir: state.settings.labelDir || '',
   };
   const key = `${entry.beforeDir}|${entry.afterDir}|${entry.maskDir}`.toLowerCase();
   const recent = [
@@ -989,8 +1026,190 @@ async function drawMaskOverlay(maskImage, transform, renderId) {
   drawMaskOverlayEntry(entry, transform);
 }
 
+function isYoloVisible() {
+  return state.annotationTarget !== 'mask';
+}
+
+function isMaskVisible() {
+  return state.annotationTarget === 'mask' || state.annotationTarget === 'overlay';
+}
+
+function isYoloEditActive() {
+  return state.annotationTarget === 'yolo-bbox' || state.annotationTarget === 'yolo-seg' || state.annotationTarget === 'overlay';
+}
+
+function currentYoloGeometryMode() {
+  return state.annotationTarget === 'yolo-seg' ? 'polygon' : 'bbox';
+}
+
+function yoloColorForClass(classId) {
+  const mapped = state.yoloClassToLabel?.[classId];
+  if (mapped?.color) return mapped.color;
+  const fallback = state.labels[classId];
+  return fallback?.color || '#4CC9F0';
+}
+
+function yoloNameForClass(classId) {
+  const mapped = state.yoloClassToLabel?.[classId];
+  if (mapped?.name) return mapped.name;
+  return state.yoloClasses?.[classId] || `class_${classId}`;
+}
+
+async function loadCurrentPairYolo(force = false) {
+  const pair = currentPair();
+  if (!pair?.labelPath) {
+    state.yoloItems = [];
+    state.yoloLoadedPath = '';
+    state.yoloSelectedIndex = -1;
+    return;
+  }
+  if (!force && state.yoloLoadedPath === pair.labelPath) return;
+  try {
+    const res = await api.loadPairYolo({
+      labelPath: pair.labelPath,
+      mappingMode: state.settings.yoloMappingMode || 'compact',
+    });
+    state.yoloItems = res.items || [];
+    state.yoloClasses = res.classes || [];
+    state.yoloLabelToClass = res.labelToClass || {};
+    state.yoloClassToLabel = res.classToLabel || {};
+    state.yoloLoadedPath = pair.labelPath;
+    state.yoloSelectedIndex = -1;
+  } catch {
+    state.yoloItems = [];
+    state.yoloLoadedPath = '';
+    state.yoloSelectedIndex = -1;
+  }
+}
+
+async function saveCurrentPairYolo() {
+  const pair = currentPair();
+  if (!pair?.labelPath) {
+    showToast('当前数据集未配置 YOLO 目录');
+    return false;
+  }
+  await api.savePairYolo({
+    labelPath: pair.labelPath,
+    items: state.yoloItems,
+    mappingMode: state.settings.yoloMappingMode || 'compact',
+  });
+  state.lastUndoType = 'yolo';
+  return true;
+}
+
+function drawYoloLayerForTransform(transform) {
+  if (!transform || !state.showMask || !isYoloVisible()) return;
+  const scale = pixelRatio();
+  annotationCtx.save();
+  annotationCtx.beginPath();
+  annotationCtx.rect(transform.clip.x, transform.clip.y, transform.clip.width, transform.clip.height);
+  annotationCtx.clip();
+
+  state.yoloItems.forEach((item, index) => {
+    const color = yoloColorForClass(item.classId);
+    const name = yoloNameForClass(item.classId);
+    const selected = index === state.yoloSelectedIndex;
+    annotationCtx.strokeStyle = color;
+    annotationCtx.lineWidth = (selected ? 3 : 2) * scale;
+
+    if (item.type === 'bbox') {
+      const x1 = transform.left + (item.cx - item.w / 2) * transform.displayWidth;
+      const y1 = transform.top + (item.cy - item.h / 2) * transform.displayHeight;
+      const w = item.w * transform.displayWidth;
+      const h = item.h * transform.displayHeight;
+      annotationCtx.fillStyle = selected ? `${color}38` : `${color}1C`;
+      annotationCtx.fillRect(x1, y1, w, h);
+      annotationCtx.strokeRect(x1, y1, w, h);
+
+      // 标签徽章
+      const fontSize = Math.round(11 * scale);
+      annotationCtx.font = `600 ${fontSize}px "Microsoft YaHei UI", sans-serif`;
+      const textW = annotationCtx.measureText(name).width;
+      const badgeH = 16 * scale;
+      const badgeY = Math.max(transform.top, y1 - badgeH);
+      annotationCtx.fillStyle = color;
+      annotationCtx.fillRect(x1, badgeY, textW + 8 * scale, badgeH);
+      annotationCtx.fillStyle = contrastingColor(color);
+      annotationCtx.fillText(name, x1 + 4 * scale, badgeY + 12 * scale);
+
+      if (selected) {
+        const hs = 4 * scale;
+        const handles = [
+          [x1, y1], [x1 + w / 2, y1], [x1 + w, y1],
+          [x1 + w, y1 + h / 2], [x1 + w, y1 + h], [x1 + w / 2, y1 + h],
+          [x1, y1 + h], [x1, y1 + h / 2],
+        ];
+        annotationCtx.fillStyle = '#ffffff';
+        annotationCtx.strokeStyle = '#111827';
+        annotationCtx.lineWidth = 1.5 * scale;
+        for (const [hx, hy] of handles) {
+          annotationCtx.fillRect(hx - hs, hy - hs, hs * 2, hs * 2);
+          annotationCtx.strokeRect(hx - hs, hy - hs, hs * 2, hs * 2);
+        }
+      }
+    } else if (item.type === 'polygon' && Array.isArray(item.points) && item.points.length >= 3) {
+      annotationCtx.beginPath();
+      item.points.forEach(([nx, ny], ptIdx) => {
+        const px = transform.left + nx * transform.displayWidth;
+        const py = transform.top + ny * transform.displayHeight;
+        if (ptIdx === 0) annotationCtx.moveTo(px, py);
+        else annotationCtx.lineTo(px, py);
+      });
+      annotationCtx.closePath();
+      annotationCtx.fillStyle = selected ? `${color}40` : `${color}22`;
+      annotationCtx.fill();
+      annotationCtx.stroke();
+      if (selected) {
+        annotationCtx.fillStyle = '#ffffff';
+        for (const [nx, ny] of item.points) {
+          const px = transform.left + nx * transform.displayWidth;
+          const py = transform.top + ny * transform.displayHeight;
+          annotationCtx.beginPath();
+          annotationCtx.arc(px, py, 3.5 * scale, 0, Math.PI * 2);
+          annotationCtx.fill();
+          annotationCtx.stroke();
+        }
+      }
+    }
+  });
+
+  // 正在拉取的新矩形框预览
+  if (state.yoloDrag?.mode === 'draw' && state.yoloDrag.currentNorm) {
+    const { x1, y1, x2, y2 } = state.yoloDrag.currentNorm;
+    const minX = transform.left + Math.min(x1, x2) * transform.displayWidth;
+    const minY = transform.top + Math.min(y1, y2) * transform.displayHeight;
+    const w = Math.abs(x2 - x1) * transform.displayWidth;
+    const h = Math.abs(y2 - y1) * transform.displayHeight;
+    const color = currentLabel().color;
+    annotationCtx.strokeStyle = color;
+    annotationCtx.lineWidth = 2 * scale;
+    annotationCtx.setLineDash([6 * scale, 4 * scale]);
+    annotationCtx.strokeRect(minX, minY, w, h);
+    annotationCtx.setLineDash([]);
+  }
+
+  // 质检定位高亮框
+  if (state.qaHighlightBox) {
+    const b = state.qaHighlightBox;
+    const rx = transform.left + (b.cx - b.w / 2) * transform.displayWidth;
+    const ry = transform.top + (b.cy - b.h / 2) * transform.displayHeight;
+    const rw = b.w * transform.displayWidth;
+    const rh = b.h * transform.displayHeight;
+    annotationCtx.strokeStyle = b.severity === 'error' ? '#ff3b30' : '#ffcc00';
+    annotationCtx.lineWidth = 3 * scale;
+    annotationCtx.setLineDash([8 * scale, 5 * scale]);
+    annotationCtx.strokeRect(rx, ry, rw, rh);
+    annotationCtx.setLineDash([]);
+  }
+
+  annotationCtx.restore();
+}
+
 function drawAnnotationPreview() {
   annotationCtx.clearRect(0, 0, annotationCanvas.width, annotationCanvas.height);
+  for (const transform of state.transforms) {
+    drawYoloLayerForTransform(transform);
+  }
   if (!state.annotationMode || !state.annotationPoints.length) return;
   const transform = state.transforms[state.annotationTransformIndex ?? 0];
   if (!transform) return;
@@ -1120,7 +1339,9 @@ function updateStatus() {
   }
   const label = currentLabel();
   const view = state.viewMode === 'compare' ? '左右对比 A｜B' : (state.mode === 'after' ? 'B' : 'A');
-  const mask = state.showMask ? (pair.maskPath ? `MASK ON: ${pair.maskPath.split(/[\\/]/).pop()}` : 'NO MASK') : 'MASK OFF';
+  const mask = isYoloVisible()
+    ? `YOLO: ${state.yoloItems.length} 个目标${state.yoloSelectedIndex >= 0 ? ` (已选 #${state.yoloSelectedIndex + 1})` : ''}`
+    : (state.showMask ? (pair.maskPath ? `MASK ON: ${pair.maskPath.split(/[\\/]/).pop()}` : 'NO MASK') : 'MASK OFF');
   let annotation = '';
   if (state.annotationMode) {
     if (state.annotationAction === 'sam') {
@@ -1132,10 +1353,14 @@ function updateStatus() {
       annotation = state.eraseStyle === 'polygon'
         ? ` | 区域删除：左键连续加点，短按右键/Enter删除区域`
         : ` | 单删标注：左键删除一个连通标注，再按 E 切换区域删除`;
+    } else if (isYoloEditActive() && currentYoloGeometryMode() === 'bbox') {
+      annotation = ` | ${label.name}：左键拖拽拉框，Esc退出`;
     } else annotation = ` | ${label.name}：左键加点，短按右键/Enter保存`;
     annotation += state.annotationAction === 'replace'
       ? '，按 W/Esc 取消'
-      : `，Backspace撤回，Esc取消，点数 ${state.annotationPoints.length}`;
+      : (isYoloEditActive() && currentYoloGeometryMode() === 'bbox' && state.annotationAction === 'add'
+        ? ''
+        : `，Backspace撤回，Esc取消，点数 ${state.annotationPoints.length}`);
   }
   const sizeInfo = currentSizeInfo();
   const sizeWarning = sizeInfo?.mismatch
@@ -1168,7 +1393,8 @@ async function render() {
   }
   ensurePairSizeInfo(pair).catch(() => {});
   try {
-    const maskPromise = state.showMask && pair.maskUrl
+    if (isYoloVisible()) await loadCurrentPairYolo();
+    const maskPromise = state.showMask && isMaskVisible() && pair.maskUrl
       ? (fastRender ? loadImagePreview(pair.maskUrl) : loadImage(pair.maskUrl))
       : null;
     if (state.viewMode === 'compare') {
@@ -1300,6 +1526,14 @@ async function loadWorkspace() {
       readPathInputs();
     }
   }
+  if (elements.labelDirPath && !state.settings.labelDir && state.settings.beforeDir && state.settings.afterDir) {
+    const suggestedLabel = await api.suggestLabelDir(state.settings).catch(() => '');
+    if (suggestedLabel) {
+      elements.labelDirPath.value = suggestedLabel;
+      updatePathPresentation(elements.labelDirPath);
+      readPathInputs();
+    }
+  }
   await api.saveSettings(state.settings);
   if (!state.settings.beforeDir || !state.settings.afterDir) {
     showToast('请先选择 A 和 B 文件夹');
@@ -1310,6 +1544,14 @@ async function loadWorkspace() {
     const loaded = await api.loadPairs(state.settings);
     state.pairs = Array.isArray(loaded) ? loaded : (loaded.pairs || []);
     state.loadSummary = Array.isArray(loaded) ? null : (loaded.summary || null);
+    if (loaded.labelDir && elements.labelDirPath && !elements.labelDirPath.value.trim()) {
+      elements.labelDirPath.value = loaded.labelDir;
+      state.settings.labelDir = loaded.labelDir;
+      updatePathPresentation(elements.labelDirPath);
+    }
+    state.yoloLoadedPath = '';
+    state.yoloItems = [];
+    state.qaHighlightBox = null;
     await loadReviewState();
     state.index = 0;
     state.lastDeletedIndex = null;
@@ -1348,8 +1590,20 @@ async function loadWorkspace() {
 }
 
 async function chooseDirectory(kind) {
-  const input = elements[`${kind}Path`];
-  const names = { before: '选择 A 图片目录', after: '选择 B 图片目录', mask: '选择 Mask 图片目录' };
+  const inputMap = {
+    before: elements.beforePath,
+    after: elements.afterPath,
+    mask: elements.maskPath,
+    labelDir: elements.labelDirPath,
+  };
+  const input = inputMap[kind];
+  if (!input) return;
+  const names = {
+    before: '选择 A 图片目录',
+    after: '选择 B 图片目录',
+    mask: '选择 Mask 图片目录',
+    labelDir: '选择 YOLO 标签目录 (labels)',
+  };
   const selected = await api.chooseDirectory({ title: names[kind], defaultPath: input.value.trim() });
   if (selected) {
     input.value = selected;
@@ -1370,6 +1624,8 @@ async function chooseDirectory(kind) {
 function navigate(delta) {
   if (!state.pairs.length || state.busy) return;
   state.index = (state.index + delta + state.pairs.length) % state.pairs.length;
+  state.qaHighlightBox = null;
+  state.yoloSelectedIndex = -1;
   closeMaskStats();
   resetAnnotation();
   state.zoom = 1; state.panX = 0; state.panY = 0;
@@ -1414,12 +1670,17 @@ function toggleCompare() {
 
 function toggleAnnotation(action, requestedEraseStyle = null) {
   if (!state.pairs.length || state.busy) return;
-  if (['erase', 'replace'].includes(action) && !currentPair().maskPath) {
+  const yoloMode = isYoloEditActive();
+  if (!yoloMode && ['erase', 'replace'].includes(action) && !currentPair().maskPath) {
     showToast(`当前图片没有 Mask，无法${action === 'replace' ? '替换颜色' : '删除标注区域'}`);
     return;
   }
+  if (yoloMode && ['erase', 'replace'].includes(action) && !state.yoloItems.length) {
+    showToast(`当前图片没有 YOLO 标注，无法${action === 'replace' ? '修改类别' : '删除标注'}`);
+    return;
+  }
   if (state.annotationMode && state.annotationAction === action) {
-    if (action === 'erase' && state.eraseStyle === 'single' && requestedEraseStyle !== 'single') {
+    if (!yoloMode && action === 'erase' && state.eraseStyle === 'single' && requestedEraseStyle !== 'single') {
       state.eraseStyle = 'polygon';
       state.annotationPoints = [];
       state.annotationCursor = null;
@@ -1433,9 +1694,14 @@ function toggleAnnotation(action, requestedEraseStyle = null) {
     state.annotationPoints = [];
     state.annotationCursor = null;
     state.annotationTransformIndex = null;
-    if (action === 'replace') showToast(`替换颜色：点击已有标注区域，替换为 ${currentLabel().name}`);
-    if (action === 'erase' && state.eraseStyle === 'polygon') {
+    if (action === 'replace') {
+      showToast(yoloMode ? `修改类别：点击已有 YOLO 标注，替换为 ${currentLabel().name}` : `替换颜色：点击已有标注区域，替换为 ${currentLabel().name}`);
+    }
+    if (!yoloMode && action === 'erase' && state.eraseStyle === 'polygon') {
       showToast('区域删除：左键连续打点，短按右键完成');
+    }
+    if (yoloMode && action === 'add') {
+      showToast(currentYoloGeometryMode() === 'polygon' ? 'YOLO 多边形：左键打点，Enter/右键保存' : 'YOLO 拉框：左键按下拖拽绘制矩形框');
     }
   }
   updateButtons();
@@ -1500,6 +1766,36 @@ async function confirmSamMask() {
   const pair = currentPair();
   const transform = state.transforms[state.annotationTransformIndex ?? 0];
   if (!pair || !transform) return;
+
+  if (isYoloEditActive()) {
+    if (!pair.labelPath) {
+      showToast('未配置 YOLO 标签目录');
+      return;
+    }
+    setBusy(true, '正在将 SAM 圈选转换为 YOLO 标注…');
+    try {
+      const res = await api.samToYolo({
+        labelPath: pair.labelPath,
+        labelId: state.activeLabelId,
+        yoloMode: currentYoloGeometryMode(),
+        mask: state.samMask,
+        maskSize: state.samMaskSize || { width: transform.sourceWidth, height: transform.sourceHeight },
+        mappingMode: state.settings.yoloMappingMode || 'compact',
+      });
+      await loadCurrentPairYolo(true);
+      state.showMask = true;
+      state.lastUndoType = 'yolo';
+      resetAnnotation();
+      showToast(`SAM 已生成 ${res.added} 个 ${currentLabel().name} YOLO 标注`);
+    } catch (error) {
+      showToast(`SAM 转 YOLO 失败：${error.message}`, 4800);
+    } finally {
+      setBusy(false);
+      scheduleRender();
+    }
+    return;
+  }
+
   if (!pair.maskPath && !state.settings.maskDir) {
     showToast('请先选择 Mask 保存目录');
     return;
@@ -1644,6 +1940,30 @@ async function finishPolygon() {
   const pair = currentPair();
   const transform = state.transforms[state.annotationTransformIndex ?? 0];
   if (!pair || !transform) return;
+
+  if (isYoloEditActive() && state.annotationAction === 'add') {
+    if (!pair.labelPath) { showToast('未配置 YOLO 标签目录'); return; }
+    const normPoints = state.annotationPoints.map((pt) => [
+      Math.max(0, Math.min(1, pt.x / transform.sourceWidth)),
+      Math.max(0, Math.min(1, pt.y / transform.sourceHeight)),
+    ]);
+    const classId = state.yoloLabelToClass?.[state.activeLabelId] ?? 0;
+    setBusy(true, '正在保存 YOLO 多边形…');
+    try {
+      state.yoloItems.push({ type: 'polygon', classId, points: normPoints });
+      await saveCurrentPairYolo();
+      state.showMask = true;
+      clearAnnotationDraft();
+      showToast(`已写入 YOLO 多边形：${currentLabel().name}`);
+    } catch (error) {
+      showToast(`YOLO 多边形保存失败：${error.message}`, 4500);
+    } finally {
+      setBusy(false);
+      scheduleRender();
+    }
+    return;
+  }
+
   if (!pair.maskPath && !state.settings.maskDir) {
     showToast('请先选择 Mask 保存目录');
     return;
@@ -1767,12 +2087,33 @@ async function undoMaskEdit() {
   }
 }
 
+async function undoYoloEdit() {
+  const pair = currentPair();
+  if (!pair?.labelPath) return false;
+  try {
+    const res = await api.undoPairYolo({ labelPath: pair.labelPath });
+    if (!res?.undone) return false;
+    await loadCurrentPairYolo(true);
+    state.showMask = true;
+    showToast('已撤销当前图片最近一次 YOLO 修改');
+    scheduleRender();
+    return true;
+  } catch (error) {
+    showToast(`撤销 YOLO 失败：${error.message}`, 4200);
+    return false;
+  }
+}
+
 async function undoLastAction() {
   if (state.busy) return;
   if (state.lastUndoType === 'delete') {
     if (await undoDelete()) return;
   }
+  if (state.lastUndoType === 'yolo' || isYoloEditActive()) {
+    if (await undoYoloEdit()) return;
+  }
   if (await undoMaskEdit()) return;
+  if (await undoYoloEdit()) return;
   if (state.lastUndoType !== 'delete') await undoDelete();
 }
 
@@ -1887,10 +2228,19 @@ async function setActiveLabel(labelId, announce = true) {
   state.activeLabelId = Number(labelId);
   state.selectedLabelId = state.activeLabelId;
   await persistLabels();
+  if (isYoloEditActive() && state.yoloSelectedIndex >= 0 && !state.annotationMode && state.yoloItems[state.yoloSelectedIndex]) {
+    const classId = state.yoloLabelToClass?.[state.activeLabelId];
+    if (classId !== undefined) {
+      state.yoloItems[state.yoloSelectedIndex].classId = classId;
+      await saveCurrentPairYolo();
+      if (announce) showToast(`已将选中目标改为 ${currentLabel().name}`);
+    }
+  } else if (announce) {
+    showToast(`当前标签：${String(state.activeLabelId).padStart(3, '0')} ${currentLabel().name} ${currentLabel().color}`);
+  }
   updateButtons();
   updateStatus();
   if (!labelPanel.hidden) renderLabelList();
-  if (announce) showToast(`当前标签：${String(state.activeLabelId).padStart(3, '0')} ${currentLabel().name} ${currentLabel().color}`);
   scheduleRender();
 }
 
@@ -1972,11 +2322,359 @@ function beginShortcutCapture() {
   window.focus();
 }
 
+function hitTestYoloHandle(transform, item, canvasPt) {
+  if (!item || item.type !== 'bbox') return -1;
+  const x1 = transform.left + (item.cx - item.w / 2) * transform.displayWidth;
+  const y1 = transform.top + (item.cy - item.h / 2) * transform.displayHeight;
+  const w = item.w * transform.displayWidth;
+  const h = item.h * transform.displayHeight;
+  const handles = [
+    [x1, y1], [x1 + w / 2, y1], [x1 + w, y1],
+    [x1 + w, y1 + h / 2], [x1 + w, y1 + h], [x1 + w / 2, y1 + h],
+    [x1, y1 + h], [x1, y1 + h / 2],
+  ];
+  const tol = 8 * pixelRatio();
+  return handles.findIndex(([hx, hy]) => Math.abs(canvasPt.x - hx) <= tol && Math.abs(canvasPt.y - hy) <= tol);
+}
+
+function pointInPolygonNorm(nx, ny, points) {
+  let inside = false;
+  for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+    const [xi, yi] = points[i];
+    const [xj, yj] = points[j];
+    const intersect = ((yi > ny) !== (yj > ny)) && (nx < ((xj - xi) * (ny - yi)) / (yj - yi + 1e-12) + xi);
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function hitTestYoloItem(normX, normY) {
+  for (let i = state.yoloItems.length - 1; i >= 0; i -= 1) {
+    const item = state.yoloItems[i];
+    if (item.type === 'bbox') {
+      if (normX >= item.cx - item.w / 2 && normX <= item.cx + item.w / 2
+        && normY >= item.cy - item.h / 2 && normY <= item.cy + item.h / 2) {
+        return i;
+      }
+    } else if (item.type === 'polygon' && Array.isArray(item.points)) {
+      if (pointInPolygonNorm(normX, normY, item.points)) return i;
+    }
+  }
+  return -1;
+}
+
+function toggleQaPanel(force) {
+  if (!elements.qaPanel) return;
+  const nextHidden = force === undefined ? !elements.qaPanel.hidden : !force;
+  elements.qaPanel.hidden = nextHidden;
+  updateButtons();
+}
+
+function renderQaResults() {
+  if (!elements.qaList) return;
+  elements.qaList.replaceChildren();
+  const report = state.qaReport;
+  if (!report) {
+    if (elements.qaSummaryBadge) elements.qaSummaryBadge.textContent = '';
+    if (elements.qaFooterInfo) elements.qaFooterInfo.textContent = '点击“检查当前图”或“扫描全量”';
+    return;
+  }
+  const filter = elements.qaFilterSeverity?.value || 'all';
+  const rows = [];
+  for (const entry of report.results || []) {
+    for (const issue of entry.issues || []) {
+      if (filter !== 'all' && issue.severity !== filter) continue;
+      rows.push(issue);
+    }
+  }
+  if (elements.qaSummaryBadge) {
+    elements.qaSummaryBadge.textContent = `通过率 ${report.passRate ?? 100}% | E:${report.errorTotal || 0} W:${report.warningTotal || 0}`;
+  }
+  if (elements.qaFooterInfo) {
+    elements.qaFooterInfo.textContent = `已扫描 ${report.scanned} 组 · 显示 ${rows.length} 条问题`;
+  }
+  if (!rows.length) {
+    const empty = document.createElement('div');
+    empty.className = 'stats-empty';
+    empty.textContent = '未发现标注质量问题';
+    elements.qaList.appendChild(empty);
+    return;
+  }
+  for (const issue of rows.slice(0, 300)) {
+    const item = document.createElement('div');
+    item.className = `qa-item ${issue.severity}`;
+    const head = document.createElement('div');
+    head.className = 'qa-item-head';
+    const pairSpan = document.createElement('span');
+    pairSpan.className = 'qa-item-pair';
+    pairSpan.textContent = issue.pairName;
+    const badge = document.createElement('span');
+    badge.className = `qa-badge ${issue.severity}`;
+    badge.textContent = issue.severity;
+    head.append(pairSpan, badge);
+
+    const msg = document.createElement('div');
+    msg.className = 'qa-item-msg';
+    msg.textContent = issue.message;
+
+    const actions = document.createElement('div');
+    actions.className = 'qa-item-actions';
+
+    const locateBtn = document.createElement('button');
+    locateBtn.textContent = '定位';
+    locateBtn.addEventListener('click', () => locateQaIssue(issue));
+    actions.appendChild(locateBtn);
+
+    if (issue.fixable) {
+      const fixBtn = document.createElement('button');
+      fixBtn.className = 'positive';
+      fixBtn.textContent = '修复';
+      fixBtn.addEventListener('click', () => fixQaIssue(issue));
+      actions.appendChild(fixBtn);
+    }
+
+    const ignoreBtn = document.createElement('button');
+    ignoreBtn.textContent = '忽略';
+    ignoreBtn.addEventListener('click', () => ignoreQaIssue(issue));
+    actions.appendChild(ignoreBtn);
+
+    item.append(head, msg, actions);
+    elements.qaList.appendChild(item);
+  }
+}
+
+async function locateQaIssue(issue) {
+  const idx = state.pairs.findIndex((p) => p.name === issue.pairName);
+  if (idx >= 0 && idx !== state.index) {
+    state.index = idx;
+    state.yoloLoadedPath = '';
+    resetAnnotation();
+    await render();
+  }
+  state.qaHighlightBox = issue.bbox ? { ...issue.bbox, severity: issue.severity } : null;
+  if (issue.bbox && state.transforms[0]) {
+    const t = state.transforms[0];
+    const targetZoom = Math.min(8, Math.max(1.2, 0.45 / Math.max(0.05, Math.max(issue.bbox.w, issue.bbox.h))));
+    state.zoom = targetZoom;
+    const cx = (issue.bbox.cx - 0.5) * t.baseWidth * targetZoom;
+    const cy = (issue.bbox.cy - 0.5) * t.baseHeight * targetZoom;
+    state.panX = -cx;
+    state.panY = -cy;
+  }
+  scheduleRender();
+}
+
+async function fixQaIssue(issue) {
+  const pair = state.pairs.find((p) => p.name === issue.pairName);
+  if (!pair) return;
+  try {
+    const res = await api.applyQaFix({ pair, issue });
+    if (res?.fixed) {
+      showToast(res.message);
+      if (pair.name === currentPair()?.name) {
+        await loadCurrentPairYolo(true);
+        scheduleRender();
+      }
+      await runQaCurrent();
+    } else {
+      showToast(res?.message || '无法自动修复');
+    }
+  } catch (error) {
+    showToast(`修复失败：${error.message}`, 4200);
+  }
+}
+
+async function fixAllQaIssues() {
+  if (!state.qaReport?.results?.length) {
+    showToast('当前没有可修复的质检问题');
+    return;
+  }
+  const fixableList = [];
+  for (const entry of state.qaReport.results) {
+    const pair = state.pairs.find((p) => p.name === entry.pairName);
+    if (!pair) continue;
+    // 从后往前收集，降低 itemIndex 删除时的索引偏移风险
+    const items = [...(entry.issues || [])].filter((iss) => iss.fixable).sort((a, b) => (b.itemIndex ?? -1) - (a.itemIndex ?? -1));
+    for (const issue of items) fixableList.push({ pair, issue });
+  }
+  if (!fixableList.length) {
+    showToast('没有支持自动修复的问题项');
+    return;
+  }
+  setBusy(true, `正在批量修复 ${fixableList.length} 项问题…`);
+  let fixedCount = 0;
+  try {
+    for (const { pair, issue } of fixableList) {
+      const res = await api.applyQaFix({ pair, issue }).catch(() => null);
+      if (res?.fixed) fixedCount += 1;
+    }
+    await loadCurrentPairYolo(true);
+    scheduleRender();
+    showToast(`已自动修复 ${fixedCount} 项问题，正在复检…`);
+  } finally {
+    setBusy(false);
+  }
+  if (state.qaReport.scanned <= 1) await runQaCurrent();
+  else await runQaScanAll();
+}
+
+async function ignoreQaIssue(issue) {
+  try {
+    await api.ignoreQaIssue({ issue });
+    if (state.qaReport?.results) {
+      for (const entry of state.qaReport.results) {
+        entry.issues = entry.issues.filter((i) => i !== issue);
+      }
+      state.qaReport.results = state.qaReport.results.filter((e) => e.issues.length > 0);
+      renderQaResults();
+    }
+    showToast('已忽略该告警');
+  } catch (error) {
+    showToast(`忽略失败：${error.message}`, 4200);
+  }
+}
+
+function qaOptionsFromUI() {
+  return {
+    enableChangeCheck: Boolean(elements.qaEnableChange?.checked),
+    changeSensitivity: elements.qaSensitivity?.value || 'medium',
+    mappingMode: state.settings.yoloMappingMode || 'compact',
+  };
+}
+
+async function runQaCurrent() {
+  const pair = currentPair();
+  if (!pair) { showToast('请先载入数据集'); return; }
+  toggleQaPanel(true);
+  if (elements.qaProgress) {
+    elements.qaProgress.hidden = false;
+    elements.qaProgress.textContent = `正在检查 ${pair.name}…`;
+  }
+  try {
+    const res = await api.inspectPairQa({ pair, options: qaOptionsFromUI() });
+    state.qaReport = {
+      scanned: 1,
+      cleanPairs: res.issueCount === 0 ? 1 : 0,
+      passRate: res.issueCount === 0 ? 100 : 0,
+      errorTotal: res.errorCount,
+      warningTotal: res.warningCount,
+      results: res.issueCount > 0 ? [res] : [],
+    };
+    renderQaResults();
+  } catch (error) {
+    showToast(`质检失败：${error.message}`, 4500);
+  } finally {
+    if (elements.qaProgress) elements.qaProgress.hidden = true;
+  }
+}
+
+async function runQaScanAll() {
+  if (!state.pairs.length) { showToast('请先载入数据集'); return; }
+  toggleQaPanel(true);
+  state.qaScanning = true;
+  if (elements.qaCancelScan) elements.qaCancelScan.hidden = false;
+  if (elements.qaProgress) {
+    elements.qaProgress.hidden = false;
+    elements.qaProgress.textContent = `准备扫描 ${state.pairs.length} 组图片…`;
+  }
+  const unsub = api.onQaProgress?.((progress) => {
+    if (elements.qaProgress) {
+      elements.qaProgress.textContent = `正在扫描 ${progress.current}/${progress.total}：${progress.pairName}`;
+    }
+  });
+  try {
+    const report = await api.scanDatasetQa({
+      pairs: state.pairs,
+      options: qaOptionsFromUI(),
+    });
+    state.qaReport = report;
+    renderQaResults();
+    showToast(report.aborted ? '已取消全量扫描' : `质检完成：通过率 ${report.passRate}%`);
+  } catch (error) {
+    showToast(`扫描失败：${error.message}`, 4500);
+  } finally {
+    unsub?.();
+    state.qaScanning = false;
+    if (elements.qaCancelScan) elements.qaCancelScan.hidden = true;
+    if (elements.qaProgress) elements.qaProgress.hidden = true;
+  }
+}
+
+async function exportQaReportFile(format) {
+  if (!state.qaReport) { showToast('请先运行质检扫描'); return; }
+  let content = '';
+  if (format === 'json') {
+    content = JSON.stringify(state.qaReport, null, 2);
+  } else {
+    const lines = ['pair_name,severity,code,message'];
+    for (const entry of state.qaReport.results || []) {
+      for (const iss of entry.issues || []) {
+        const msg = `"${String(iss.message || '').replace(/"/g, '""')}"`;
+        lines.push(`${iss.pairName},${iss.severity},${iss.code},${msg}`);
+      }
+    }
+    content = `\uFEFF${lines.join('\n')}\n`;
+  }
+  try {
+    const saved = await api.exportQaReport({ content, format });
+    if (saved) showToast(`质检报告已导出：${saved}`, 4200);
+  } catch (error) {
+    showToast(`导出失败：${error.message}`, 4200);
+  }
+}
+
+async function convertAllMaskToYolo() {
+  if (!state.pairs.length) { showToast('请先载入数据集'); return; }
+  setBusy(true, '正在将 Mask 批量转换为 YOLO 标签…');
+  try {
+    const res = await api.convertMaskToYolo({
+      pairs: state.pairs,
+      yoloMode: currentYoloGeometryMode(),
+      mappingMode: state.settings.yoloMappingMode || 'compact',
+    });
+    await loadCurrentPairYolo(true);
+    scheduleRender();
+    showToast(`已转换 ${res.converted} 组 Mask → YOLO`);
+  } catch (error) {
+    showToast(`转换失败：${error.message}`, 4500);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function convertAllYoloToMask() {
+  if (!state.pairs.length || !state.settings.maskDir) {
+    showToast('请先载入数据集并指定 Mask 目录');
+    return;
+  }
+  setBusy(true, '正在将 YOLO 标签批量转换为 Mask…');
+  try {
+    const targets = state.pairs.map((p) => ({
+      ...p,
+      targetMaskPath: p.maskPath || `${state.settings.maskDir.replace(/[\\/]+$/, '')}/${p.name.replace(/\.[^.]+$/, '')}.png`,
+    }));
+    const res = await api.convertYoloToMask({
+      maskDir: state.settings.maskDir,
+      pairs: targets,
+      mappingMode: state.settings.yoloMappingMode || 'compact',
+    });
+    clearImageCache();
+    showToast(`已转换 ${res.converted} 组 YOLO → Mask，建议重新载入刷新缩略图`);
+  } catch (error) {
+    showToast(`转换失败：${error.message}`, 4500);
+  } finally {
+    setBusy(false);
+  }
+}
+
 async function handleAction(action) {
   const handlers = {
     mask: () => { state.showMask = !state.showMask; scheduleRender(); },
     labels: () => toggleLabelPanel(),
     stats: openMaskStats,
+    qa: () => toggleQaPanel(),
+    'mask-to-yolo': convertAllMaskToYolo,
+    'yolo-to-mask': convertAllYoloToMask,
     annotate: () => toggleAnnotation('add'),
     erase: () => toggleAnnotation('erase'),
     'replace-color': () => toggleAnnotation('replace'),
@@ -1997,6 +2695,98 @@ async function handleAction(action) {
   await handlers[action]?.();
 }
 
+async function handleYoloPointerDown(event, point) {
+  if (!state.transforms.length) return true;
+  if (!state.annotationMode && state.yoloSelectedIndex >= 0) {
+    const selItem = state.yoloItems[state.yoloSelectedIndex];
+    for (let tIdx = 0; tIdx < state.transforms.length; tIdx += 1) {
+      const transform = state.transforms[tIdx];
+      const handleIdx = hitTestYoloHandle(transform, selItem, point);
+      if (handleIdx >= 0) {
+        state.annotationTransformIndex = tIdx;
+        state.yoloDrag = {
+          mode: 'resize',
+          handle: handleIdx,
+          pointerId: event.pointerId,
+          transformIndex: tIdx,
+          originItem: { ...selItem },
+        };
+        canvas.setPointerCapture(event.pointerId);
+        return true;
+      }
+    }
+  }
+
+  const imagePoint = toImagePoint(point, state.annotationMode && state.annotationAction === 'add');
+  const transform = state.transforms[state.annotationTransformIndex ?? 0];
+  if (!imagePoint || !transform) {
+    if (!state.annotationMode) {
+      state.yoloSelectedIndex = -1;
+      drawAnnotationPreview();
+    }
+    return true;
+  }
+  const tIdx = state.annotationTransformIndex ?? 0;
+  const normX = imagePoint.x / transform.sourceWidth;
+  const normY = imagePoint.y / transform.sourceHeight;
+  const hitIdx = hitTestYoloItem(normX, normY);
+
+  if (state.annotationMode && state.annotationAction === 'erase') {
+    if (hitIdx >= 0) {
+      state.yoloItems.splice(hitIdx, 1);
+      state.yoloSelectedIndex = -1;
+      await saveCurrentPairYolo();
+      drawAnnotationPreview();
+      showToast('已删除 YOLO 标注');
+    } else {
+      showToast('未点击到 YOLO 标注');
+    }
+    return true;
+  }
+
+  if (state.annotationMode && state.annotationAction === 'replace') {
+    if (hitIdx >= 0) {
+      const classId = state.yoloLabelToClass?.[state.activeLabelId] ?? 0;
+      state.yoloItems[hitIdx].classId = classId;
+      await saveCurrentPairYolo();
+      drawAnnotationPreview();
+      showToast(`已将 YOLO 标注类别修改为 ${currentLabel().name}`);
+    } else {
+      showToast('未点击到 YOLO 标注');
+    }
+    return true;
+  }
+
+  if (state.annotationMode && state.annotationAction === 'add' && currentYoloGeometryMode() === 'bbox') {
+    state.yoloDrag = {
+      mode: 'draw',
+      pointerId: event.pointerId,
+      transformIndex: tIdx,
+      startNorm: { x: normX, y: normY },
+      currentNorm: { x1: normX, y1: normY, x2: normX, y2: normY },
+    };
+    canvas.setPointerCapture(event.pointerId);
+    return true;
+  }
+
+  if (!state.annotationMode) {
+    state.yoloSelectedIndex = hitIdx;
+    if (hitIdx >= 0 && state.yoloItems[hitIdx].type === 'bbox') {
+      state.yoloDrag = {
+        mode: 'move',
+        pointerId: event.pointerId,
+        transformIndex: tIdx,
+        startNorm: { x: normX, y: normY },
+        originItem: { ...state.yoloItems[hitIdx] },
+      };
+      canvas.setPointerCapture(event.pointerId);
+    }
+    drawAnnotationPreview();
+    return true;
+  }
+  return false;
+}
+
 canvas.addEventListener('pointerdown', async (event) => {
   if (state.busy) return;
   canvas.focus();
@@ -2007,6 +2797,9 @@ canvas.addEventListener('pointerdown', async (event) => {
     canvas.setPointerCapture(event.pointerId);
     canvas.classList.add('dragging');
     return;
+  }
+  if (event.button === 0 && isYoloEditActive() && state.annotationAction !== 'sam') {
+    if (await handleYoloPointerDown(event, point)) return;
   }
   if (event.button !== 0 || !state.annotationMode) return;
   if (state.annotationAction === 'sam') {
@@ -2043,7 +2836,7 @@ canvas.addEventListener('pointerdown', async (event) => {
     await replaceConnectedColorAt(imagePoint);
     return;
   }
-  if (!state.annotationPoints.length && !(await ensureWritableMaskGrid(currentPair()))) {
+  if (!isYoloEditActive() && !state.annotationPoints.length && !(await ensureWritableMaskGrid(currentPair()))) {
     state.annotationTransformIndex = null;
     return;
   }
@@ -2062,7 +2855,48 @@ canvas.addEventListener('pointermove', (event) => {
     scheduleRender(true);
     return;
   }
+  if (state.yoloDrag && event.pointerId === state.yoloDrag.pointerId) {
+    const transform = state.transforms[state.yoloDrag.transformIndex ?? 0];
+    if (transform) {
+      const pt = canvasPointToImage(transform, canvasPoint(event), true);
+      if (pt) {
+        const nx = Math.max(0, Math.min(1, pt.x / transform.sourceWidth));
+        const ny = Math.max(0, Math.min(1, pt.y / transform.sourceHeight));
+        if (state.yoloDrag.mode === 'draw') {
+          state.yoloDrag.currentNorm.x2 = nx;
+          state.yoloDrag.currentNorm.y2 = ny;
+        } else if (state.yoloDrag.mode === 'move' && state.yoloSelectedIndex >= 0) {
+          const dx = nx - state.yoloDrag.startNorm.x;
+          const dy = ny - state.yoloDrag.startNorm.y;
+          const orig = state.yoloDrag.originItem;
+          state.yoloItems[state.yoloSelectedIndex].cx = Math.max(orig.w / 2, Math.min(1 - orig.w / 2, orig.cx + dx));
+          state.yoloItems[state.yoloSelectedIndex].cy = Math.max(orig.h / 2, Math.min(1 - orig.h / 2, orig.cy + dy));
+        } else if (state.yoloDrag.mode === 'resize' && state.yoloSelectedIndex >= 0) {
+          const orig = state.yoloDrag.originItem;
+          let x1 = orig.cx - orig.w / 2;
+          let y1 = orig.cy - orig.h / 2;
+          let x2 = orig.cx + orig.w / 2;
+          let y2 = orig.cy + orig.h / 2;
+          const h = state.yoloDrag.handle;
+          if ([0, 6, 7].includes(h)) x1 = Math.min(nx, x2 - 0.002);
+          if ([2, 3, 4].includes(h)) x2 = Math.max(nx, x1 + 0.002);
+          if ([0, 1, 2].includes(h)) y1 = Math.min(ny, y2 - 0.002);
+          if ([4, 5, 6].includes(h)) y2 = Math.max(ny, y1 + 0.002);
+          state.yoloItems[state.yoloSelectedIndex].cx = (x1 + x2) / 2;
+          state.yoloItems[state.yoloSelectedIndex].cy = (y1 + y2) / 2;
+          state.yoloItems[state.yoloSelectedIndex].w = x2 - x1;
+          state.yoloItems[state.yoloSelectedIndex].h = y2 - y1;
+        }
+        drawAnnotationPreview();
+      }
+    }
+    return;
+  }
   if (state.annotationMode) {
+    if (isYoloEditActive() && state.annotationAction === 'add' && currentYoloGeometryMode() === 'bbox') {
+      canvas.style.cursor = 'crosshair';
+      return;
+    }
     const polygonMode = state.annotationAction === 'add'
       || (state.annotationAction === 'erase' && state.eraseStyle === 'polygon');
     if (!polygonMode) return;
@@ -2073,6 +2907,31 @@ canvas.addEventListener('pointermove', (event) => {
     drawAnnotationPreview();
     return;
   }
+  if (isYoloEditActive() && state.transforms.length) {
+    const pt = canvasPoint(event);
+    let nextCursor = '';
+    if (state.yoloSelectedIndex >= 0 && state.yoloItems[state.yoloSelectedIndex]) {
+      const sel = state.yoloItems[state.yoloSelectedIndex];
+      const handleCursors = ['nwse-resize', 'ns-resize', 'nesw-resize', 'ew-resize', 'nwse-resize', 'ns-resize', 'nesw-resize', 'ew-resize'];
+      for (const transform of state.transforms) {
+        const hIdx = hitTestYoloHandle(transform, sel, pt);
+        if (hIdx >= 0) {
+          nextCursor = handleCursors[hIdx];
+          break;
+        }
+      }
+    }
+    if (!nextCursor) {
+      const imgPt = toImagePoint(pt, false);
+      const t = state.transforms[state.annotationTransformIndex ?? 0];
+      if (imgPt && t && hitTestYoloItem(imgPt.x / t.sourceWidth, imgPt.y / t.sourceHeight) >= 0) {
+        nextCursor = 'move';
+      }
+    }
+    canvas.style.cursor = nextCursor;
+  } else {
+    canvas.style.cursor = '';
+  }
 });
 
 canvas.addEventListener('pointerleave', () => {
@@ -2081,7 +2940,35 @@ canvas.addEventListener('pointerleave', () => {
   drawAnnotationPreview();
 });
 
-canvas.addEventListener('pointerup', (event) => {
+canvas.addEventListener('pointerup', async (event) => {
+  if (state.yoloDrag && event.pointerId === state.yoloDrag.pointerId) {
+    canvas.releasePointerCapture?.(event.pointerId);
+    const drag = state.yoloDrag;
+    state.yoloDrag = null;
+    if (drag.mode === 'draw' && drag.currentNorm) {
+      const { x1, y1, x2, y2 } = drag.currentNorm;
+      const w = Math.abs(x2 - x1);
+      const h = Math.abs(y2 - y1);
+      if (w >= 0.004 && h >= 0.004) {
+        const classId = state.yoloLabelToClass?.[state.activeLabelId] ?? 0;
+        state.yoloItems.push({
+          type: 'bbox',
+          classId,
+          cx: (x1 + x2) / 2,
+          cy: (y1 + y2) / 2,
+          w,
+          h,
+        });
+        state.yoloSelectedIndex = state.yoloItems.length - 1;
+        await saveCurrentPairYolo();
+        showToast(`已添加 YOLO 框：${currentLabel().name}`);
+      }
+    } else if ((drag.mode === 'move' || drag.mode === 'resize') && state.yoloSelectedIndex >= 0) {
+      await saveCurrentPairYolo();
+    }
+    drawAnnotationPreview();
+    return;
+  }
   if (!state.drag || event.pointerId !== state.drag.pointerId) return;
   canvas.releasePointerCapture?.(event.pointerId);
   state.drag = null;
@@ -2182,7 +3069,16 @@ window.addEventListener('keydown', async (event) => {
   if (state.annotationMode) {
     if (key === ' ' || key === 'Tab') { event.preventDefault(); togglePhase(); return; }
     if (key === 'Enter' && state.annotationAction === 'sam') { event.preventDefault(); await confirmSamMask(); return; }
-    if (key === 'Enter' && state.annotationAction !== 'replace') { event.preventDefault(); await finishPolygon(); return; }
+    if (key === 'Enter' && state.annotationAction !== 'replace') {
+      event.preventDefault();
+      if (isYoloEditActive() && state.annotationAction === 'add' && currentYoloGeometryMode() === 'bbox') {
+        resetAnnotation();
+        scheduleRender();
+      } else {
+        await finishPolygon();
+      }
+      return;
+    }
     if (key === 'Backspace') {
       event.preventDefault();
       await removeLastAnnotationPoint();
@@ -2220,6 +3116,14 @@ window.addEventListener('keydown', async (event) => {
   else if (shortcut === 'N') nextUnreviewed();
   else if (shortcut === 'M') await toggleReviewed();
   else if (key === 'Delete' && event.shiftKey) await permanentDeleteCurrent();
+  else if ((key === 'Delete' || key === 'Backspace') && isYoloEditActive() && state.yoloSelectedIndex >= 0) {
+    event.preventDefault();
+    state.yoloItems.splice(state.yoloSelectedIndex, 1);
+    state.yoloSelectedIndex = -1;
+    await saveCurrentPairYolo();
+    drawAnnotationPreview();
+    showToast('已删除选中的 YOLO 标注');
+  }
   else if (key === 'Delete') await deleteCurrentPair();
   else if (shortcut === 'U') await undoDelete();
   else if (shortcut === 'Ctrl+Z') await undoLastAction();
@@ -2327,6 +3231,29 @@ document.getElementById('clear-shortcut').addEventListener('click', () => {
   elements.labelShortcut.value = '';
 });
 
+elements.annotationTarget?.addEventListener('change', async () => {
+  state.annotationTarget = elements.annotationTarget.value;
+  state.settings.annotationMode = state.annotationTarget;
+  elements.annotationTarget.blur();
+  canvas.focus();
+  resetAnnotation();
+  state.yoloSelectedIndex = -1;
+  api.saveSettings(state.settings).catch(() => {});
+  await render();
+});
+if (elements.labelDirPath) {
+  elements.labelDirPath.addEventListener('input', () => updatePathPresentation(elements.labelDirPath));
+  elements.labelDirPath.addEventListener('blur', () => updatePathPresentation(elements.labelDirPath));
+}
+document.getElementById('qa-close')?.addEventListener('click', () => toggleQaPanel(false));
+document.getElementById('qa-check-current')?.addEventListener('click', runQaCurrent);
+document.getElementById('qa-scan-all')?.addEventListener('click', runQaScanAll);
+document.getElementById('qa-fix-all')?.addEventListener('click', fixAllQaIssues);
+elements.qaCancelScan?.addEventListener('click', () => api.cancelQaScan());
+elements.qaFilterSeverity?.addEventListener('change', renderQaResults);
+document.getElementById('qa-export-csv')?.addEventListener('click', () => exportQaReportFile('csv'));
+document.getElementById('qa-export-json')?.addEventListener('click', () => exportQaReportFile('json'));
+
 new ResizeObserver(() => scheduleRender()).observe(viewer);
 watchPixelRatio();
 
@@ -2336,6 +3263,7 @@ async function initialize() {
       api.loadSettings(), api.loadLabels(), api.appVersion(),
     ]);
     state.settings = settings;
+    state.annotationTarget = settings.annotationMode || 'mask';
     state.maskOpacity = settings.maskOpacity;
     state.blinkIntervalMs = settings.blinkIntervalMs;
     elements.maskOpacity.value = String(state.maskOpacity);

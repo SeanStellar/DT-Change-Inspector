@@ -1,6 +1,6 @@
 {
   "name": "dual-temporal-change-inspector",
-  "version": "3.6.6",
+  "version": "3.6.7",
   "description": "双时相影像查看、变化检查与多颜色 Mask 标注工具",
   "main": "electron/main.js",
   "type": "commonjs",

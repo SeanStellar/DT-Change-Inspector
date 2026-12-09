@@ -28,6 +28,12 @@
         <button data-choose="mask">选择</button>
         <button data-load>载入</button>
       </div>
+      <div class="path-row">
+        <label for="label-dir-path">YOLO</label>
+        <input id="label-dir-path" type="text" spellcheck="false" placeholder="默认数据集根目录 labels/">
+        <button data-choose="labelDir">选择</button>
+        <button data-load>载入</button>
+      </div>
       <div class="recent-row">
         <label for="recent-datasets">最近</label>
         <select id="recent-datasets" aria-label="最近数据集">
@@ -86,6 +92,43 @@
       </footer>
     </aside>
 
+    <aside id="qa-panel" class="qa-panel" hidden aria-label="标注质检中心">
+      <header>
+        <span>标注质检中心 <small id="qa-summary-badge"></small></span>
+        <button id="qa-close" class="icon-button" title="关闭">×</button>
+      </header>
+      <div class="qa-controls">
+        <div class="qa-btn-row">
+          <button id="qa-check-current" class="positive">检查当前图</button>
+          <button id="qa-scan-all">扫描全量</button>
+          <button id="qa-fix-all" title="批量修复所有支持自动修复的问题">一键修复</button>
+          <button id="qa-cancel-scan" hidden>取消</button>
+        </div>
+        <div class="qa-options-row">
+          <label><input id="qa-enable-change" type="checkbox"> 双时相变化检查</label>
+          <select id="qa-sensitivity" aria-label="变化灵敏度">
+            <option value="low">低灵敏度</option>
+            <option value="medium" selected>中灵敏度</option>
+            <option value="high">高灵敏度</option>
+          </select>
+          <select id="qa-filter-severity" aria-label="筛选级别">
+            <option value="all">全部问题</option>
+            <option value="error">仅 Error</option>
+            <option value="warning">仅 Warning</option>
+          </select>
+        </div>
+        <div id="qa-progress" class="qa-progress" hidden></div>
+      </div>
+      <div id="qa-list" class="qa-list"></div>
+      <footer>
+        <span id="qa-footer-info">点击“检查当前图”或“扫描全量”</span>
+        <div class="qa-export-group">
+          <button id="qa-export-csv">导出 CSV</button>
+          <button id="qa-export-json">导出 JSON</button>
+        </div>
+      </footer>
+    </aside>
+
     <nav class="toolbar" aria-label="功能栏">
       <div class="tool-group">
         <button id="mask-button" data-action="mask" title="显示 / 隐藏 Mask [S]">Mask</button>
@@ -102,10 +145,17 @@
       <span class="tool-separator"></span>
 
       <div class="tool-group">
-        <button id="annotate-button" data-action="annotate" title="彩色多边形标注 [Q]">彩色标注</button>
+        <select id="annotation-target" class="mode-select" title="切换标注格式（沿用 Q/E/W/F/S/Ctrl+Z 快捷键）" aria-label="标注格式">
+          <option value="mask">Mask 分割</option>
+          <option value="yolo-bbox">YOLO 框</option>
+          <option value="yolo-seg">YOLO 多边形</option>
+          <option value="overlay">Mask+YOLO 叠加</option>
+        </select>
+        <button id="annotate-button" data-action="annotate" title="标注 [Q]">彩色标注</button>
         <button id="erase-button" data-action="erase" title="删除标注 [E]；Shift+E 切换区域删除">删标注</button>
         <button id="replace-color-button" data-action="replace-color" title="替换颜色 [W]">替换颜色</button>
         <button id="sam-button" data-action="sam" title="AI 圈选 [F]">AI 圈选</button>
+        <button id="qa-button" data-action="qa" title="打开标注质检中心">质检</button>
       </div>
 
       <span class="tool-separator"></span>
@@ -149,6 +199,8 @@
             <button id="reset-button" data-action="reset" role="menuitem" title="重置视图 [R / 0]">重置视图</button>
             <button id="swap-button" data-action="swap" role="menuitem" title="互换当前同名 A、B 原始文件 [X]">互换 A/B 文件</button>
             <button id="stats-button" data-action="stats" role="menuitem" title="统计当前 Mask 的标签像素">当前 Mask 统计</button>
+            <button id="mask-to-yolo-button" data-action="mask-to-yolo" role="menuitem" title="将当前数据集 Mask 批量转换为 YOLO 标签">Mask → YOLO (全量)</button>
+            <button id="yolo-to-mask-button" data-action="yolo-to-mask" role="menuitem" title="将当前数据集 YOLO 标签批量转为 Mask">YOLO → Mask (全量)</button>
             <span class="menu-separator"></span>
             <button id="permanent-delete-button" class="menu-danger" data-action="permanent-delete" role="menuitem" title="彻底删除当前组 [Shift+Delete]">彻底删除…</button>
           </div>

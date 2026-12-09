@@ -18,11 +18,12 @@ function normalizeRecentDatasets(value) {
     const beforeDir = typeof item.beforeDir === 'string' ? item.beforeDir.trim() : '';
     const afterDir = typeof item.afterDir === 'string' ? item.afterDir.trim() : '';
     const maskDir = typeof item.maskDir === 'string' ? item.maskDir.trim() : '';
+    const labelDir = typeof item.labelDir === 'string' ? item.labelDir.trim() : '';
     if (!beforeDir || !afterDir) continue;
     const key = `${beforeDir}|${afterDir}|${maskDir}`.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    recent.push({ beforeDir, afterDir, maskDir });
+    recent.push(labelDir ? { beforeDir, afterDir, maskDir, labelDir } : { beforeDir, afterDir, maskDir });
     if (recent.length >= MAX_RECENT_DATASETS) break;
   }
   return recent;
