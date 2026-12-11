@@ -32,6 +32,16 @@
     };
   }
 
+  function meetsMinimumBoxSize(widthNorm, heightNorm, sourceWidth, sourceHeight, minPx = 3) {
+    const minW = Number(sourceWidth) > 0 ? minPx / Number(sourceWidth) : 0;
+    const minH = Number(sourceHeight) > 0 ? minPx / Number(sourceHeight) : 0;
+    return widthNorm >= minW && heightNorm >= minH;
+  }
+
+  function minNormForPixel(sourceSize, minPx = 1) {
+    return Number(sourceSize) > 0 ? Math.min(1, minPx / Number(sourceSize)) : 0.002;
+  }
+
   function canvasBackingSize(width, height, ratio = 1) {
     const scale = Number(ratio) > 0 ? Number(ratio) : 1;
     return {
@@ -40,8 +50,8 @@
     };
   }
 
-  if (root) root.annotationCoordinates = { canvasBackingSize, canvasPointToImage, panForZoomAtPoint };
+  if (root) root.annotationCoordinates = { canvasBackingSize, canvasPointToImage, meetsMinimumBoxSize, minNormForPixel, panForZoomAtPoint };
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { canvasBackingSize, canvasPointToImage, panForZoomAtPoint };
+    module.exports = { canvasBackingSize, canvasPointToImage, meetsMinimumBoxSize, minNormForPixel, panForZoomAtPoint };
   }
 }(typeof window !== 'undefined' ? window : null));

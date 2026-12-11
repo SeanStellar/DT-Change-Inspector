@@ -1,7 +1,7 @@
 'use strict';
 
 const api = window.desktopAPI;
-const { canvasBackingSize, canvasPointToImage, panForZoomAtPoint } = window.annotationCoordinates;
+const { canvasBackingSize, canvasPointToImage, meetsMinimumBoxSize, minNormForPixel, panForZoomAtPoint } = window.annotationCoordinates;
 
 window.addEventListener('error', (event) => {
   api.logRenderer?.('error', event.message || 'renderer-error', {
@@ -2878,10 +2878,12 @@ canvas.addEventListener('pointermove', (event) => {
           let x2 = orig.cx + orig.w / 2;
           let y2 = orig.cy + orig.h / 2;
           const h = state.yoloDrag.handle;
-          if ([0, 6, 7].includes(h)) x1 = Math.min(nx, x2 - 0.002);
-          if ([2, 3, 4].includes(h)) x2 = Math.max(nx, x1 + 0.002);
-          if ([0, 1, 2].includes(h)) y1 = Math.min(ny, y2 - 0.002);
-          if ([4, 5, 6].includes(h)) y2 = Math.max(ny, y1 + 0.002);
+          const minW = minNormForPixel(transform.sourceWidth);
+          const minH = minNormForPixel(transform.sourceHeight);
+          if ([0, 6, 7].includes(h)) x1 = Math.min(nx, x2 - minW);
+          if ([2, 3, 4].includes(h)) x2 = Math.max(nx, x1 + minW);
+          if ([0, 1, 2].includes(h)) y1 = Math.min(ny, y2 - minH);
+          if ([4, 5, 6].includes(h)) y2 = Math.max(ny, y1 + minH);
           state.yoloItems[state.yoloSelectedIndex].cx = (x1 + x2) / 2;
           state.yoloItems[state.yoloSelectedIndex].cy = (y1 + y2) / 2;
           state.yoloItems[state.yoloSelectedIndex].w = x2 - x1;
@@ -2949,7 +2951,8 @@ canvas.addEventListener('pointerup', async (event) => {
       const { x1, y1, x2, y2 } = drag.currentNorm;
       const w = Math.abs(x2 - x1);
       const h = Math.abs(y2 - y1);
-      if (w >= 0.004 && h >= 0.004) {
+      const transform = state.transforms[drag.transformIndex ?? 0];
+      if (meetsMinimumBoxSize(w, h, transform?.sourceWidth, transform?.sourceHeight)) {
         const classId = state.yoloLabelToClass?.[state.activeLabelId] ?? 0;
         state.yoloItems.push({
           type: 'bbox',

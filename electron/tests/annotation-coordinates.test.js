@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const { canvasBackingSize, canvasPointToImage, panForZoomAtPoint } = require('../core/annotation-coordinates');
+const { canvasBackingSize, canvasPointToImage, meetsMinimumBoxSize, minNormForPixel, panForZoomAtPoint } = require('../core/annotation-coordinates');
 
 const transform = {
   clip: { x: 0, y: 0, width: 200, height: 200 },
@@ -92,4 +92,25 @@ test('edge snapping never accepts points outside the active viewport clip', () =
   assert.equal(canvasPointToImage(transform, { x: 201, y: 100 }, true), null);
   assert.equal(canvasPointToImage(transform, { x: 100, y: -1 }, true), null);
   assert.equal(canvasPointToImage(transform, { x: 100, y: 201 }, true), null);
+});
+
+test('small boxes on large images survive the minimum-size check', () => {
+  // 3840x2160 图上的 12x40 像素框：旧规则 (>=0.004) 会静默丢弃
+  assert.equal(meetsMinimumBoxSize(12 / 3840, 40 / 2160, 3840, 2160), true);
+  assert.equal(12 / 3840 >= 0.004, false);
+});
+
+test('accidental clicks below 3 source pixels are rejected', () => {
+  assert.equal(meetsMinimumBoxSize(2 / 3840, 40 / 2160, 3840, 2160), false);
+  assert.equal(meetsMinimumBoxSize(12 / 3840, 2 / 2160, 3840, 2160), false);
+  assert.equal(meetsMinimumBoxSize(3 / 3840, 3 / 2160, 3840, 2160), true);
+});
+
+test('unknown source size falls back to accepting any non-zero box', () => {
+  assert.equal(meetsMinimumBoxSize(0.0001, 0.0001, 0, 0), true);
+});
+
+test('resize minimum step follows one source pixel', () => {
+  assert.equal(minNormForPixel(3840), 1 / 3840);
+  assert.equal(minNormForPixel(0), 0.002);
 });
